@@ -10,15 +10,30 @@ use std::time::{Duration, Instant};
 use crate::protocol::{self, Decoder, Encoder, Input, Monitor, Patch};
 use crate::tls::{self, Invitation};
 use anyhow::{Context, Result, bail, ensure};
+use subtle::ConstantTimeEq;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_PERIOD: Duration = Duration::from_millis(40);
+const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(120);
 const ACCEPT: u8 = 1;
+const DENIED: u8 = 0;
 
 pub enum Notice {
-    Listening { address: SocketAddr, code: String },
+    Listening {
+        address: SocketAddr,
+        fingerprint: String,
+    },
+    /// Operator only: tell these two numbers to the sharing user.
+    Challenge {
+        a: u32,
+        b: u32,
+    },
+    /// Sharing PC only: compare the fingerprint, then type a * b.
+    NeedProduct {
+        fingerprint: String,
+    },
     Peer(SocketAddr),
     RequestControl,
     RequestShare(Vec<Monitor>),
@@ -31,6 +46,7 @@ pub enum Notice {
 
 pub enum Action {
     Approve,
+    Product(u64),
     Input(Vec<Input>),
     Text(String),
 }
@@ -107,7 +123,6 @@ impl Session {
         ctx: egui::Context,
         host: String,
         port: u16,
-        code: String,
         desktop: impl Desktop + Send + 'static,
     ) -> Result<Self> {
         Self::spawn(ctx, move |worker| {
@@ -118,7 +133,7 @@ impl Session {
             for address in addresses.filter(SocketAddr::is_ipv4) {
                 worker.cancel.check()?;
                 match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-                    Ok(tcp) => return worker.share(tcp, code, desktop),
+                    Ok(tcp) => return worker.share(tcp, desktop),
                     Err(error) => last = Some(error),
                 }
             }
@@ -246,7 +261,7 @@ impl Worker {
         let expires = Instant::now() + tls::INVITATION_TTL;
         self.notify(Notice::Listening {
             address: listener.local_addr()?,
-            code: invite.code(),
+            fingerprint: invite.fingerprint(),
         })?;
         let tcp = loop {
             self.cancel.check()?;
@@ -267,6 +282,21 @@ impl Worker {
         tcp.set_nonblocking(false)?;
         self.prepare(&tcp)?;
         let mut stream = invite.accept(tcp)?;
+        let (a, b) = tls::operands()?;
+        self.notify(Notice::Challenge { a, b })?;
+        timeout(&stream.sock, CHALLENGE_TIMEOUT)?;
+        let mut given = [0u8; 8];
+        stream
+            .read_exact(&mut given)
+            .context("Sharing PC did not send the product")?;
+        let expected = (u64::from(a) * u64::from(b)).to_be_bytes();
+        if !bool::from(expected.ct_eq(&given)) {
+            // One attempt only: the listener is already closed.
+            if stream.write_all(&[DENIED]).is_ok() {
+                stream.flush().ok();
+            }
+            bail!("Wrong product. Create a new invitation.");
+        }
         self.approve(Notice::RequestControl)?;
         timeout(&stream.sock, DECISION_TIMEOUT + CONNECT_TIMEOUT)?;
         stream.write_all(&[ACCEPT])?;
@@ -289,10 +319,20 @@ impl Worker {
         }
     }
 
-    fn share(&self, tcp: TcpStream, code: String, mut desktop: impl Desktop) -> Result<()> {
+    fn share(&self, tcp: TcpStream, mut desktop: impl Desktop) -> Result<()> {
         self.prepare(&tcp)?;
-        let mut stream = tls::connect(tcp, &code)?;
-        drop(code);
+        let (mut stream, fingerprint) = tls::connect(tcp)?;
+        self.notify(Notice::NeedProduct { fingerprint })?;
+        let Action::Product(product) = self
+            .actions
+            .recv_timeout(CHALLENGE_TIMEOUT)
+            .context("Product entry ended or timed out")?
+        else {
+            bail!("Expected the product")
+        };
+        self.cancel.check()?;
+        stream.write_all(&product.to_be_bytes())?;
+        stream.flush()?;
         timeout(&stream.sock, DECISION_TIMEOUT + CONNECT_TIMEOUT)?;
         let mut response = [0u8];
         stream
@@ -359,7 +399,7 @@ impl Worker {
         let mut text = String::new();
         while let Ok(action) = self.actions.try_recv() {
             match action {
-                Action::Approve => bail!("Unexpected approval"),
+                Action::Approve | Action::Product(_) => bail!("Unexpected action"),
                 Action::Input(batch) => {
                     for e in batch {
                         if matches!(
@@ -437,14 +477,17 @@ mod tests {
     }
     fn pair(client: FakeDesktop) -> Result<(Session, Session)> {
         let operator = Session::listen(egui::Context::default(), "127.0.0.1:0".parse()?)?;
-        let Notice::Listening { address, code } = next(&operator)? else {
+        let Notice::Listening {
+            address,
+            fingerprint,
+        } = next(&operator)?
+        else {
             bail!("Missing invitation")
         };
         let user = Session::share(
             egui::Context::default(),
             address.ip().to_string(),
             address.port(),
-            code,
             client.clone(),
         )?;
         let Notice::Peer(operator_address) = next(&user)? else {
@@ -452,6 +495,15 @@ mod tests {
         };
         assert_eq!(operator_address, address);
         assert!(matches!(next(&operator)?, Notice::Peer(_)));
+        let Notice::Challenge { a, b } = next(&operator)? else {
+            bail!("No challenge")
+        };
+        assert!((100_000..=999_999).contains(&a) && (100_000..=999_999).contains(&b));
+        let Notice::NeedProduct { fingerprint: seen } = next(&user)? else {
+            bail!("No product request")
+        };
+        assert_eq!(seen, fingerprint);
+        user.send(Action::Product(u64::from(a) * u64::from(b)))?;
         match next(&operator)? {
             Notice::RequestControl => {}
             Notice::Ended(message) => bail!("Operator authentication failed: {message}"),
@@ -465,6 +517,38 @@ mod tests {
         assert_eq!(displays, [LEFT, RIGHT]);
         assert_eq!(client.captures.load(Ordering::SeqCst), 0);
         Ok((operator, user))
+    }
+
+    #[test]
+    fn wrong_product_is_denied_with_one_attempt_and_never_captures() -> Result<()> {
+        let client = FakeDesktop::default();
+        let operator = Session::listen(egui::Context::default(), "127.0.0.1:0".parse()?)?;
+        let Notice::Listening { address, .. } = next(&operator)? else {
+            bail!("Missing invitation")
+        };
+        let user = Session::share(
+            egui::Context::default(),
+            address.ip().to_string(),
+            address.port(),
+            client.clone(),
+        )?;
+        assert!(matches!(next(&user)?, Notice::Peer(_)));
+        assert!(matches!(next(&operator)?, Notice::Peer(_)));
+        let Notice::Challenge { a, b } = next(&operator)? else {
+            bail!("No challenge")
+        };
+        assert!(matches!(next(&user)?, Notice::NeedProduct { .. }));
+        user.send(Action::Product(u64::from(a) * u64::from(b) + 1))?;
+        let Notice::Ended(reason) = next(&operator)? else {
+            bail!("Operator continued after a wrong product")
+        };
+        assert!(reason.contains("Wrong product"));
+        let Notice::Ended(reason) = next(&user)? else {
+            bail!("Sharing PC continued after denial")
+        };
+        assert!(reason.contains("Access denied"));
+        assert_eq!(client.captures.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 
     #[test]

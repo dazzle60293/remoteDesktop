@@ -61,8 +61,17 @@ enum Screen {
     Wait(&'static str),
     Invite {
         address: SocketAddr,
-        code: String,
+        fingerprint: String,
         expires: Instant,
+    },
+    /// Operator: read these numbers to the sharing user.
+    Challenge {
+        a: u32,
+        b: u32,
+    },
+    /// Sharing PC: compare the fingerprint, then type a * b.
+    Product {
+        fingerprint: String,
     },
     ApproveControl,
     ApproveShare(usize),
@@ -81,7 +90,7 @@ struct App {
     role: Role,
     server: String,
     port: String,
-    code: String,
+    product: String,
     session: Option<Session>,
     stop_key: Option<hotkey::Hotkey>,
     peer: String,
@@ -137,7 +146,7 @@ impl App {
             role: Role::Share,
             server: String::new(),
             port: "45880".into(),
-            code: String::new(),
+            product: String::new(),
             session: None,
             stop_key: None,
             peer: String::new(),
@@ -153,7 +162,7 @@ impl App {
         self.stop_key = None;
         self.screen = Screen::Home;
         self.peer.clear();
-        self.code.clear();
+        self.product.clear();
         self.draft.clear();
         self.received.clear();
         self.text_open = false;
@@ -174,16 +183,23 @@ impl App {
                 Err(TryRecvError::Disconnected) => bail!("The session worker stopped unexpectedly"),
             };
             match notice {
-                Notice::Listening { address, code } => {
+                Notice::Listening {
+                    address,
+                    fingerprint,
+                } => {
                     self.screen = Screen::Invite {
                         address,
-                        code,
+                        fingerprint,
                         expires: Instant::now() + tls::INVITATION_TTL,
                     };
                 }
                 Notice::Peer(peer) => {
                     self.peer = peer.to_string();
                     self.screen = Screen::Wait("Checking the invitation…");
+                }
+                Notice::Challenge { a, b } => self.screen = Screen::Challenge { a, b },
+                Notice::NeedProduct { fingerprint } => {
+                    self.screen = Screen::Product { fingerprint }
                 }
                 Notice::RequestControl => self.screen = Screen::ApproveControl,
                 Notice::RequestShare(monitors) => {
@@ -226,16 +242,10 @@ impl App {
                     !self.server.trim().is_empty(),
                     "Enter the operator’s IPv4 address or host name"
                 );
-                ensure!(
-                    self.code.trim().len() == 64,
-                    "Paste the 64-character invitation"
-                );
-                let code = std::mem::take(&mut self.code);
                 Session::share(
                     ctx.clone(),
                     self.server.trim().into(),
                     port,
-                    code,
                     desktop::Controls::new(),
                 )?
             }
@@ -255,7 +265,7 @@ impl App {
         ui.add_space(4.);
         if self.role == Role::Share {
             ui.heading("Connect to an operator");
-            ui.label("The operator can see your displays only after you approve.");
+            ui.label("The operator can see your displays only after you approve. You will type a product the operator reads to you; no long code is needed.");
             let width = (ui.available_width() - 129.).max(200.);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -270,15 +280,6 @@ impl App {
                 });
                 port_field(ui, &mut self.port);
             });
-            ui.label("One-time invitation");
-            ui.add(
-                TextEdit::singleline(&mut self.code)
-                    .margin(egui::Margin::symmetric(8, 7))
-                    .password(true)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Paste the invitation from the operator")
-                    .char_limit(128),
-            );
             if button(ui, "Connect", BLUE) {
                 self.start(ui.ctx())?;
             }
@@ -312,7 +313,7 @@ impl App {
             }
             Screen::Invite {
                 address,
-                code,
+                fingerprint,
                 expires,
             } => {
                 ui.heading("Waiting for the sharing PC");
@@ -323,14 +324,40 @@ impl App {
                     secs / 60,
                     secs % 60
                 ));
-                ui.label("Send your reachable IPv4 address or host name, port and invitation to the person you trust over a private channel.");
+                ui.label("Tell the person you trust your reachable IPv4 address or host name and port. Then read them this certificate fingerprint:");
                 ui.add_space(4.);
-                ui.monospace(code);
-                if button(ui, "Copy invitation", BLUE) {
-                    ctx.copy_text(code.clone());
-                }
-                ui.weak("Only the first connection attempt can use this invitation.");
+                ui.monospace(fingerprint);
+                ui.weak("They must see the same fingerprint before typing anything. Only the first connection attempt can use this invitation, and it gets one try at the product.");
                 ctx.request_repaint_after(Duration::from_secs(1));
+            }
+            Screen::Challenge { a, b } => {
+                ui.heading("Read these two numbers to the sharing user");
+                ui.add_space(4.);
+                ui.label(RichText::new(format!("{a}  ×  {b}")).monospace().size(30.));
+                ui.label("They must type the product. Only the real sharing user, whom you reach by voice, should be told. Any wrong answer ends this invitation.");
+                ui.monospace(&self.peer);
+            }
+            Screen::Product { fingerprint } => {
+                ui.heading("Verify the operator");
+                ui.label("The operator's screen must show exactly this fingerprint:");
+                ui.monospace(fingerprint);
+                ui.add_space(6.);
+                ui.label("Ask the operator for the two numbers, multiply them, and type the product. You have one try.");
+                ui.add(
+                    TextEdit::singleline(&mut self.product)
+                        .margin(egui::Margin::symmetric(8, 7))
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Product of the two numbers")
+                        .char_limit(16),
+                );
+                let digits = self.product.trim();
+                let valid = !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit());
+                if ui.add_enabled(valid, Button::new("Send product")).clicked() {
+                    let value = digits.parse::<u64>().context("The product is too large")?;
+                    self.session()?.send(Action::Product(value))?;
+                    self.product.clear();
+                    self.screen = Screen::Wait("Waiting for the operator…");
+                }
             }
             Screen::ApproveControl => {
                 ui.heading("Accept this connection?");

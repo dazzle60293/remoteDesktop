@@ -6,14 +6,18 @@
 
 ## Connect
 
-1. On the operator PC, choose **Control another PC** and **Create invitation**. The default TCP port is 45880.
-2. Privately send the reachable server IPv4 address or DNS name, port and copied invitation to the client user.
-3. On the client, choose **Share this PC**. Enter those details and click **Connect**.
-4. The operator checks the client address and selects **Accept connection**.
-5. The client verifies the operator, closes private windows and selects **Share all displays and allow control**.
+1. On the operator PC, choose **Control another PC** and **Create invitation**. The default TCP port is 45880. The window shows a certificate fingerprint (five groups of four hex digits).
+2. Tell the client user the operator's reachable IPv4 address or DNS name and port. No long code is typed.
+3. On the client, choose **Share this PC**, enter the address and port, and click **Connect**.
+4. The client window shows the fingerprint it received. **Both users compare it aloud; they must match exactly.** Stop if they differ.
+5. The operator window now shows two random six-digit numbers, `A × B`. The operator reads them to the client user by voice.
+6. The client user multiplies them and types the product. There is one attempt. A wrong product ends the invitation.
+7. The operator checks the client address and selects **Accept connection**.
+8. The client closes private windows and selects **Share all displays and allow control**.
 
-A new TLS 1.3 certificate and random token protect each invitation. Send the invitation over a trusted private channel.
-It contains the server certificate fingerprint and a bearer credential. A connection attempt consumes it. Unused invitations expire after five minutes.
+Each invitation uses a new TLS 1.3 certificate. The fingerprint comparison authenticates the operator and stops a man in the middle.
+The product authenticates the client: an attacker who cannot hear the operator cannot compute it. It is about 38 bits, which is why only one try is allowed.
+A connection attempt consumes the invitation. Unused invitations expire after five minutes. The operator has 120 seconds to relay the numbers.
 Each person has one minute to approve. If either declines or the connection fails, start again with a new invitation.
 
 The operator listens on all IPv4 interfaces for one connection. Use a permitted LAN or VPN route to the listening port.

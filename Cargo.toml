@@ -10,7 +10,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
 egui = "0.31.1"
 jpeg-decoder = { version = "0.3.2", default-features = false }
 jpeg-encoder = { version = "0.6.1", features = ["simd"] }
