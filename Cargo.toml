@@ -1,0 +1,33 @@
+[package]
+name = "remote-desk"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "RemoteDesk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+egui = "0.31.1"
+jpeg-decoder = { version = "0.3.2", default-features = false }
+jpeg-encoder = { version = "0.6.1", features = ["simd"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+subtle = "2.6"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_Security"
+] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 4
