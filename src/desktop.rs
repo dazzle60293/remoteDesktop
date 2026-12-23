@@ -528,7 +528,10 @@ mod tests {
             for _ in 0..20 {
                 capture(m)?;
             }
-            println!("  capture: {:.1} ms/frame", start.elapsed().as_secs_f64() * 50.0);
+            println!(
+                "  capture: {:.1} ms/frame",
+                start.elapsed().as_secs_f64() * 50.0
+            );
         }
         let mut encoder = Encoder::new(&monitors);
         for label in ["first (full) frame", "second (unchanged) frame"] {
