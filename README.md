@@ -6,19 +6,14 @@
 
 ## Connect
 
-1. On the operator PC, choose **Control another PC** and **Create invitation**. The default TCP port is 45880. The window shows a certificate fingerprint (five groups of four hex digits).
-2. Tell the client user the operator's reachable IPv4 address or DNS name and port. No long code is typed.
-3. On the client, choose **Share this PC**, enter the address and port, and click **Connect**.
-4. The client window shows the fingerprint it received. **Both users compare it aloud; they must match exactly.** Stop if they differ.
-5. The operator window shows a one-time password: 4 bytes, eight hex digits like `A1B2 C3D4`, that changes every minute. The operator reads it to the client user by voice.
-6. The client user types it. A typo is allowed; three wrong tries end the invitation.
-7. The operator checks the client address and selects **Accept connection**.
-8. The client closes private windows and selects **Share all displays and allow control**.
+Use this only on a private, trusted LAN or WLAN or a VPN. Connecting starts sharing immediately.
 
-Each invitation uses a new TLS 1.3 certificate. The fingerprint comparison authenticates the operator and stops a man in the middle.
-The password authenticates the client: an attacker who cannot see the operator's screen cannot guess it. It has 32 bits, rotates every minute (the previous minute's value is also accepted at the boundary) and allows three tries per invitation.
-A connection attempt consumes the invitation. Unused invitations expire after five minutes. The client has 120 seconds to enter the password.
-Each person has one minute to approve. If either declines or the connection fails, start again with a new invitation.
+1. On the operator PC, choose **Control another PC** and **Create invitation**. The window shows the listening port, a certificate fingerprint and a **one-time password**: 4 bytes, eight hex digits like `A1B2 C3D4`, changing every minute.
+2. On the client PC, choose **Share this PC**. Enter the operator address as `host:port` (for example `192.168.1.23:28000`; the port defaults to 45880) and the current password, then click **Connect**.
+3. A correct password starts sharing all displays with remote control at once. There are no approval buttons. The sharing window shows the operator fingerprint, the **Stop sharing** button and the Ctrl+Shift+F8 stop key, and it can be minimized.
+
+A wrong or expired password is refused and the operator keeps listening. Three refused connections end the invitation. Unused invitations expire after five minutes.
+Each invitation uses a new TLS 1.3 certificate. The client does not pin it, so the 32-bit password proves only that the client saw the operator's screen. Compare the two fingerprints to rule out a man in the middle, and do not use this on an untrusted network.
 
 The operator listens on all IPv4 interfaces for one connection. Use a permitted LAN or VPN route to the listening port.
 Direct WAN access also requires a reachable operator address and port. This build has no relay or NAT traversal.

@@ -64,15 +64,6 @@ enum Screen {
         fingerprint: String,
         expires: Instant,
     },
-    /// Operator: a sharing PC connected; keep showing the rotating password.
-    Challenge,
-    /// Sharing PC: compare the fingerprint, then type the operator's password.
-    Password {
-        fingerprint: String,
-        left: u8,
-    },
-    ApproveControl,
-    ApproveShare(usize),
     Sharing,
     Viewing(Viewer),
 }
@@ -89,6 +80,7 @@ struct App {
     server: String,
     port: String,
     product: String,
+    fingerprint: String,
     otp: Option<(tls::Secret, Instant)>,
     session: Option<Session>,
     stop_key: Option<hotkey::Hotkey>,
@@ -98,6 +90,8 @@ struct App {
     draft: String,
     received: String,
 }
+
+const DEFAULT_PORT: u16 = 45880;
 
 fn button(ui: &mut Ui, label: &str, fill: Color32) -> bool {
     ui.add(
@@ -121,8 +115,8 @@ fn window(ctx: &Context, screen: &Screen) {
     ctx.send_viewport_cmd(Cmd::Minimized(false));
     let (min, size, title) = match screen {
         Screen::Sharing => (
-            [510., 66.],
-            [550., 78.],
+            [510., 86.],
+            [550., 98.],
             "RemoteDesk  |  Sharing all monitors",
         ),
         Screen::Viewing(_) => ([500., 340.], [1024., 680.], "RemoteDesk  |  Control"),
@@ -139,8 +133,9 @@ impl App {
             screen: Screen::Home,
             role: Role::Share,
             server: String::new(),
-            port: "45880".into(),
+            port: DEFAULT_PORT.to_string(),
             product: String::new(),
+            fingerprint: String::new(),
             otp: None,
             session: None,
             stop_key: None,
@@ -158,6 +153,7 @@ impl App {
         self.screen = Screen::Home;
         self.peer.clear();
         self.product.clear();
+        self.fingerprint.clear();
         self.otp = None;
         self.draft.clear();
         self.received.clear();
@@ -196,14 +192,21 @@ impl App {
                     self.peer = peer.to_string();
                     self.screen = Screen::Wait("Checking the invitation…");
                 }
-                Notice::Challenge => self.screen = Screen::Challenge,
-                Notice::NeedPassword { fingerprint, left } => {
-                    self.product.clear();
-                    self.screen = Screen::Password { fingerprint, left }
+                Notice::Failed(message) => self.feedback = message,
+                Notice::RequestControl => {
+                    // The sharing user already proved themselves with the one-time password.
+                    self.session()?.send(Action::Approve)?;
+                    self.screen = Screen::Wait("Starting remote control…");
                 }
-                Notice::RequestControl => self.screen = Screen::ApproveControl,
-                Notice::RequestShare(monitors) => {
-                    self.screen = Screen::ApproveShare(monitors.len())
+                Notice::RequestShare(fingerprint) => {
+                    // Typing the host and one-time password is the consent. The stop key must
+                    // be registered before the worker may capture anything.
+                    let stop = self.session()?.cancel.clone();
+                    self.stop_key = Some(hotkey::register(move || stop.stop())?);
+                    self.session()?.send(Action::Approve)?;
+                    self.fingerprint = fingerprint;
+                    self.screen = Screen::Sharing;
+                    window(ctx, &self.screen);
                 }
                 Notice::Sharing => ensure!(self.stop_key.is_some(), "Missing local stop shortcut"),
                 Notice::Viewing(monitors) => {
@@ -230,26 +233,45 @@ impl App {
     }
 
     fn start(&mut self, ctx: &Context) -> Result<()> {
-        let port = self
-            .port
-            .trim()
-            .parse::<u16>()
-            .context("Enter a port between 1 and 65535")?;
-        ensure!(port != 0, "The port must be between 1 and 65535");
         let session = match self.role {
             Role::Share => {
+                let text = self.server.trim();
                 ensure!(
-                    !self.server.trim().is_empty(),
-                    "Enter the operator’s IPv4 address or host name"
+                    !text.is_empty(),
+                    "Enter the operator’s address, like 192.168.1.23:28000"
                 );
+                let (host, port) = match text.rsplit_once(':') {
+                    Some((host, port)) => (
+                        host,
+                        port.parse::<u16>().context(
+                            "Enter the address as host:port, with a port from 1 to 65535",
+                        )?,
+                    ),
+                    None => (text, DEFAULT_PORT),
+                };
+                ensure!(
+                    !host.is_empty() && port != 0,
+                    "Enter a host and a port from 1 to 65535"
+                );
+                let password = tls::parse(&self.product)?;
+                self.product.clear();
                 Session::share(
                     ctx.clone(),
-                    self.server.trim().into(),
+                    host.into(),
                     port,
+                    password,
                     desktop::Controls::new(),
                 )?
             }
-            Role::Control => Session::listen(ctx.clone(), SocketAddr::from(([0, 0, 0, 0], port)))?,
+            Role::Control => {
+                let port = self
+                    .port
+                    .trim()
+                    .parse::<u16>()
+                    .context("Enter a port between 1 and 65535")?;
+                ensure!(port != 0, "The port must be between 1 and 65535");
+                Session::listen(ctx.clone(), SocketAddr::from(([0, 0, 0, 0], port)))?
+            }
         };
         self.feedback.clear();
         self.session = Some(session);
@@ -265,27 +287,29 @@ impl App {
         ui.add_space(4.);
         if self.role == Role::Share {
             ui.heading("Connect to an operator");
-            ui.label("The operator can see your displays only after you approve. You will type an 8-digit password shown on the operator PC.");
-            let width = (ui.available_width() - 129.).max(200.);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label("Server address");
-                    ui.add(
-                        TextEdit::singleline(&mut self.server)
-                            .margin(egui::Margin::symmetric(8, 7))
-                            .desired_width(width)
-                            .hint_text("IPv4 address or host name")
-                            .char_limit(253),
-                    );
-                });
-                port_field(ui, &mut self.port);
-            });
+            ui.label("Enter the operator's address and the one-time password shown on the operator PC. Connecting starts sharing all your displays with control; use only on a private network.");
+            ui.label("Server (host:port)");
+            ui.add(
+                TextEdit::singleline(&mut self.server)
+                    .margin(egui::Margin::symmetric(8, 7))
+                    .desired_width(f32::INFINITY)
+                    .hint_text("192.168.1.23:28000")
+                    .char_limit(260),
+            );
+            ui.label("One-time password");
+            ui.add(
+                TextEdit::singleline(&mut self.product)
+                    .margin(egui::Margin::symmetric(8, 7))
+                    .desired_width(f32::INFINITY)
+                    .hint_text("A1B2 C3D4")
+                    .char_limit(16),
+            );
             if button(ui, "Connect", BLUE) {
                 self.start(ui.ctx())?;
             }
         } else {
             ui.heading("Invite someone to share");
-            ui.label("This PC will accept one incoming connection.");
+            ui.label("This PC will accept one incoming connection from someone who types the password shown here.");
             port_field(ui, &mut self.port);
             ui.label("Use a permitted TCP port on the LAN or over a VPN. RemoteDesk never changes your firewall settings.");
             if button(ui, "Create invitation", BLUE) {
@@ -342,70 +366,12 @@ impl App {
                 ui.label("Tell the person you trust your reachable IPv4 address or host name and port. Then read them this certificate fingerprint:");
                 ui.add_space(4.);
                 ui.monospace(fingerprint);
-                ui.weak("They must see the same fingerprint before typing anything. Only the first connection attempt can use this invitation.");
+                ui.weak("The sharing user can compare this fingerprint with the one shown in their sharing window.");
                 self.show_password(ui);
+                if !self.feedback.is_empty() {
+                    ui.colored_label(RED, &self.feedback);
+                }
                 ctx.request_repaint_after(Duration::from_secs(1));
-            }
-            Screen::Challenge => {
-                ui.heading("Read the password to the sharing user");
-                self.show_password(ui);
-                ui.monospace(&self.peer);
-            }
-            Screen::Password { fingerprint, left } => {
-                ui.heading("Verify the operator");
-                ui.label("The operator's screen must show exactly this fingerprint:");
-                ui.monospace(fingerprint);
-                ui.add_space(6.);
-                ui.label(format!(
-                    "Type the 8-digit password the operator reads to you. It changes every minute. Tries left: {left}."
-                ));
-                ui.add(
-                    TextEdit::singleline(&mut self.product)
-                        .margin(egui::Margin::symmetric(8, 7))
-                        .desired_width(f32::INFINITY)
-                        .hint_text("A1B2 C3D4")
-                        .char_limit(16),
-                );
-                let parsed = tls::parse(&self.product);
-                if ui
-                    .add_enabled(parsed.is_ok(), Button::new("Send password"))
-                    .clicked()
-                {
-                    self.session()?.send(Action::Password(parsed?))?;
-                    self.product.clear();
-                    self.screen = Screen::Wait("Waiting for the operator…");
-                }
-            }
-            Screen::ApproveControl => {
-                ui.heading("Accept this connection?");
-                ui.monospace(&self.peer);
-                ui.label("Confirm this address belongs to the person you invited. They must still approve screen sharing.");
-                if button(ui, "Accept connection", BLUE) {
-                    self.session()?.send(Action::Approve)?;
-                    self.screen = Screen::Wait("Waiting for sharing approval…");
-                }
-            }
-            Screen::ApproveShare(count) => {
-                ui.heading("Allow remote control?");
-                ui.monospace(&self.peer);
-                let displays = if *count == 1 {
-                    "your display".to_owned()
-                } else {
-                    format!("all {count} displays")
-                };
-                ui.label(format!(
-                    "The operator will see {displays} and can use your keyboard and mouse."
-                ));
-                ui.label("Close private windows first. Only continue if you trust the operator.");
-                ui.strong("Press Ctrl+Shift+F8 at any time to stop sharing.");
-                if button(ui, "Share all displays and allow control", RED) {
-                    let stop = self.session()?.cancel.clone();
-                    self.stop_key = Some(hotkey::register(move || stop.stop())?);
-                    self.session()?.send(Action::Approve)?;
-                    self.screen = Screen::Sharing;
-                    window(&ctx, &self.screen);
-                    ctx.request_repaint();
-                }
             }
             _ => bail!("Unexpected connection screen"),
         }
@@ -490,7 +456,7 @@ impl App {
                         let size = if self.text_open {
                             vec2(550., 540.)
                         } else {
-                            vec2(550., 78.)
+                            vec2(550., 98.)
                         };
                         ctx.send_viewport_cmd(Cmd::InnerSize(size));
                     }
@@ -498,6 +464,7 @@ impl App {
             });
             if sharing {
                 ui.strong("All displays shared     ·     Ctrl+Shift+F8 to stop");
+                ui.weak(format!("Operator fingerprint {}", self.fingerprint));
             }
         });
         if stop {

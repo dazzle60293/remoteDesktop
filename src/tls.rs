@@ -102,7 +102,7 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 pub struct Invitation {
-    connection: ServerConnection,
+    config: Arc<ServerConfig>,
     fingerprint: String,
     expires: Instant,
 }
@@ -120,7 +120,7 @@ impl Invitation {
         config.send_tls13_tickets = 0;
         config.alpn_protocols = vec![PROTOCOL.to_vec()];
         Ok(Self {
-            connection: ServerConnection::new(Arc::new(config))?,
+            config: Arc::new(config),
             fingerprint,
             expires: Instant::now() + INVITATION_TTL,
         })
@@ -133,9 +133,9 @@ impl Invitation {
     }
 
     /// Completes the TLS handshake. The client is authenticated later by the typed product.
-    pub fn accept(self, tcp: TcpStream) -> Result<StreamOwned<ServerConnection, TcpStream>> {
+    pub fn accept(&self, tcp: TcpStream) -> Result<StreamOwned<ServerConnection, TcpStream>> {
         ensure!(Instant::now() < self.expires, "Invitation expired");
-        let mut stream = StreamOwned::new(self.connection, tcp);
+        let mut stream = StreamOwned::new(ServerConnection::new(self.config.clone())?, tcp);
         let mut hello = [0];
         stream
             .read_exact(&mut hello)

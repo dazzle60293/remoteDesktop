@@ -10,17 +10,16 @@ use std::time::{Duration, Instant};
 use crate::protocol::{self, Decoder, Encoder, Input, Monitor, Patch};
 use crate::tls::{self, Invitation};
 use anyhow::{Context, Result, bail, ensure};
+use rustls::{ServerConnection, StreamOwned};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_PERIOD: Duration = Duration::from_millis(40);
-const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(120);
 const ACCEPT: u8 = 1;
 const PASS_OK: u8 = 1;
 const PASS_BAD: u8 = 0;
-const PASS_LOCKED: u8 = 2;
-const ATTEMPTS: u8 = 3;
+const FAILURES: u8 = 3;
 
 pub enum Notice {
     /// Operator only: the window derives the rotating password from `secret` and `start`.
@@ -30,16 +29,12 @@ pub enum Notice {
         secret: tls::Secret,
         start: Instant,
     },
-    /// Operator only: a sharing PC connected and is entering the password.
-    Challenge,
-    /// Sharing PC only: compare the fingerprint, then type the operator's password.
-    NeedPassword {
-        fingerprint: String,
-        left: u8,
-    },
+    /// Operator only: a connection was refused (wrong password or protocol).
+    Failed(String),
     Peer(SocketAddr),
     RequestControl,
-    RequestShare(Vec<Monitor>),
+    /// Sharing PC: about to share; carries the operator certificate fingerprint.
+    RequestShare(String),
     Sharing,
     Viewing(Vec<Monitor>),
     Image(Patch),
@@ -49,7 +44,6 @@ pub enum Notice {
 
 pub enum Action {
     Approve,
-    Password(u32),
     Input(Vec<Input>),
     Text(String),
 }
@@ -126,6 +120,7 @@ impl Session {
         ctx: egui::Context,
         host: String,
         port: u16,
+        password: u32,
         desktop: impl Desktop + Send + 'static,
     ) -> Result<Self> {
         Self::spawn(ctx, move |worker| {
@@ -136,7 +131,7 @@ impl Session {
             for address in addresses.filter(SocketAddr::is_ipv4) {
                 worker.cancel.check()?;
                 match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-                    Ok(tcp) => return worker.share(tcp, desktop),
+                    Ok(tcp) => return worker.share(tcp, password, desktop),
                     Err(error) => last = Some(error),
                 }
             }
@@ -233,7 +228,7 @@ impl Worker {
         Ok(())
     }
 
-    fn prepare(&self, tcp: &TcpStream) -> Result<()> {
+    fn prepare(&self, tcp: &TcpStream, announce: bool) -> Result<()> {
         {
             let mut socket = self.cancel.socket.lock().unwrap();
             self.cancel.check()?;
@@ -241,7 +236,10 @@ impl Worker {
         }
         tcp.set_nodelay(true)?;
         timeout(tcp, CONNECT_TIMEOUT)?;
-        self.notify(Notice::Peer(tcp.peer_addr()?))
+        if announce {
+            self.notify(Notice::Peer(tcp.peer_addr()?))?;
+        }
+        Ok(())
     }
 
     fn approve(&self, notice: Notice) -> Result<()> {
@@ -257,6 +255,35 @@ impl Worker {
         self.cancel.check()
     }
 
+    /// TLS handshake, then the one-time password. Any failure leaves the listener open.
+    fn authenticate(
+        &self,
+        tcp: TcpStream,
+        invite: &Invitation,
+        secret: &tls::Secret,
+        start: Instant,
+    ) -> Result<StreamOwned<ServerConnection, TcpStream>> {
+        // Winsock inherits nonblocking mode from the listener. TLS uses blocking I/O.
+        tcp.set_nonblocking(false)?;
+        self.prepare(&tcp, false)?;
+        let peer = tcp.peer_addr()?;
+        let mut stream = invite.accept(tcp)?;
+        let mut given = [0u8; 4];
+        stream
+            .read_exact(&mut given)
+            .context("No password received")?;
+        if !tls::check(secret, start, u32::from_be_bytes(given)) {
+            if stream.write_all(&[PASS_BAD]).is_ok() {
+                stream.flush().ok();
+            }
+            bail!("wrong or expired password from {peer}");
+        }
+        stream.write_all(&[PASS_OK])?;
+        stream.flush()?;
+        self.notify(Notice::Peer(peer))?;
+        Ok(stream)
+    }
+
     fn listen(&self, address: SocketAddr) -> Result<()> {
         let listener = TcpListener::bind(address).context("Cannot listen on this TCP port")?;
         listener.set_nonblocking(true)?;
@@ -270,46 +297,39 @@ impl Worker {
             secret,
             start,
         })?;
-        let tcp = loop {
-            self.cancel.check()?;
-            ensure!(
-                Instant::now() < expires,
-                "Invitation expired. Create a new invitation."
-            );
-            match listener.accept() {
-                Ok((tcp, _)) => break tcp,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(35))
+        let mut failures = 0;
+        let mut stream = loop {
+            let tcp = loop {
+                self.cancel.check()?;
+                ensure!(
+                    Instant::now() < expires,
+                    "Invitation expired. Create a new invitation."
+                );
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(35))
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) => return Err(e.into()),
+            };
+            match self.authenticate(tcp, &invite, &secret, start) {
+                Ok(stream) => break stream,
+                Err(e) => {
+                    self.cancel.check()?;
+                    failures += 1;
+                    ensure!(
+                        failures < FAILURES,
+                        "Too many failed connections. Create a new invitation."
+                    );
+                    self.notify(Notice::Failed(format!(
+                        "Refused a connection: {e:#}. {} tries left.",
+                        FAILURES - failures
+                    )))?;
+                }
             }
         };
         drop(listener);
-        // Winsock inherits nonblocking mode from the listener. TLS uses blocking I/O.
-        tcp.set_nonblocking(false)?;
-        self.prepare(&tcp)?;
-        let mut stream = invite.accept(tcp)?;
-        self.notify(Notice::Challenge)?;
-        timeout(&stream.sock, CHALLENGE_TIMEOUT)?;
-        for attempt in 1..=ATTEMPTS {
-            let mut given = [0u8; 4];
-            stream
-                .read_exact(&mut given)
-                .context("Sharing PC did not send the password")?;
-            if tls::check(&secret, start, u32::from_be_bytes(given)) {
-                stream.write_all(&[PASS_OK])?;
-                stream.flush()?;
-                break;
-            }
-            let last = attempt == ATTEMPTS;
-            if stream
-                .write_all(&[if last { PASS_LOCKED } else { PASS_BAD }])
-                .is_ok()
-            {
-                stream.flush().ok();
-            }
-            ensure!(!last, "Too many wrong passwords. Create a new invitation.");
-        }
         self.approve(Notice::RequestControl)?;
         timeout(&stream.sock, DECISION_TIMEOUT + CONNECT_TIMEOUT)?;
         stream.write_all(&[ACCEPT])?;
@@ -332,37 +352,20 @@ impl Worker {
         }
     }
 
-    fn share(&self, tcp: TcpStream, mut desktop: impl Desktop) -> Result<()> {
-        self.prepare(&tcp)?;
+    fn share(&self, tcp: TcpStream, password: u32, mut desktop: impl Desktop) -> Result<()> {
+        self.prepare(&tcp, true)?;
         let (mut stream, fingerprint) = tls::connect(tcp)?;
-        let mut left = ATTEMPTS;
-        loop {
-            self.notify(Notice::NeedPassword {
-                fingerprint: fingerprint.clone(),
-                left,
-            })?;
-            let Action::Password(password) = self
-                .actions
-                .recv_timeout(CHALLENGE_TIMEOUT)
-                .context("Password entry ended or timed out")?
-            else {
-                bail!("Expected the password")
-            };
-            self.cancel.check()?;
-            stream.write_all(&password.to_be_bytes())?;
-            stream.flush()?;
-            timeout(&stream.sock, IO_TIMEOUT)?;
-            let mut status = [0];
-            stream
-                .read_exact(&mut status)
-                .context("Operator closed the connection")?;
-            match status[0] {
-                PASS_OK => break,
-                PASS_BAD => left -= 1,
-                PASS_LOCKED => bail!("Too many wrong passwords. Ask for a new invitation."),
-                _ => bail!("Unexpected operator reply"),
-            }
-        }
+        stream.write_all(&password.to_be_bytes())?;
+        stream.flush()?;
+        timeout(&stream.sock, IO_TIMEOUT)?;
+        let mut status = [0];
+        stream
+            .read_exact(&mut status)
+            .context("Operator closed the connection")?;
+        ensure!(
+            status == [PASS_OK],
+            "Wrong or expired password. Ask the operator for the current one."
+        );
         timeout(&stream.sock, DECISION_TIMEOUT + CONNECT_TIMEOUT)?;
         let mut response = [0u8];
         stream
@@ -371,7 +374,7 @@ impl Worker {
         ensure!(response == [ACCEPT], "Access denied");
         let monitors = desktop.layout()?;
         protocol::check_layout(&monitors)?;
-        self.approve(Notice::RequestShare(monitors.clone()))?;
+        self.approve(Notice::RequestShare(fingerprint))?;
         timeout(&stream.sock, IO_TIMEOUT)?;
         self.notify(Notice::Sharing)?;
         protocol::write_layout(&mut stream, &monitors)?;
@@ -429,7 +432,7 @@ impl Worker {
         let mut text = String::new();
         while let Ok(action) = self.actions.try_recv() {
             match action {
-                Action::Approve | Action::Password(_) => bail!("Unexpected action"),
+                Action::Approve => bail!("Unexpected approval"),
                 Action::Input(batch) => {
                     for e in batch {
                         if matches!(
@@ -505,111 +508,115 @@ mod tests {
     fn next(s: &Session) -> Result<Notice> {
         Ok(s.notices.recv_timeout(Duration::from_secs(4))?)
     }
+    struct Invite {
+        operator: Session,
+        address: SocketAddr,
+        fingerprint: String,
+        secret: tls::Secret,
+        start: Instant,
+    }
+
+    impl Invite {
+        fn new() -> Result<Self> {
+            let operator = Session::listen(egui::Context::default(), "127.0.0.1:0".parse()?)?;
+            let Notice::Listening {
+                address,
+                fingerprint,
+                secret,
+                start,
+            } = next(&operator)?
+            else {
+                bail!("Missing invitation")
+            };
+            Ok(Self {
+                operator,
+                address,
+                fingerprint,
+                secret,
+                start,
+            })
+        }
+
+        fn password(&self) -> u32 {
+            tls::otp(&self.secret, tls::window(self.start))
+        }
+
+        fn join(&self, password: u32, client: &FakeDesktop) -> Result<Session> {
+            Session::share(
+                egui::Context::default(),
+                self.address.ip().to_string(),
+                self.address.port(),
+                password,
+                client.clone(),
+            )
+        }
+    }
+
     fn pair(client: FakeDesktop) -> Result<(Session, Session)> {
-        let operator = Session::listen(egui::Context::default(), "127.0.0.1:0".parse()?)?;
-        let Notice::Listening {
-            address,
-            fingerprint,
-            secret,
-            start,
-        } = next(&operator)?
-        else {
-            bail!("Missing invitation")
-        };
-        let user = Session::share(
-            egui::Context::default(),
-            address.ip().to_string(),
-            address.port(),
-            client.clone(),
-        )?;
+        let invite = Invite::new()?;
+        let user = invite.join(invite.password(), &client)?;
         let Notice::Peer(operator_address) = next(&user)? else {
             bail!("Missing server address")
         };
-        assert_eq!(operator_address, address);
-        assert!(matches!(next(&operator)?, Notice::Peer(_)));
-        assert!(matches!(next(&operator)?, Notice::Challenge));
-        let Notice::NeedPassword {
-            fingerprint: seen,
-            left,
-        } = next(&user)?
-        else {
-            bail!("No password request")
-        };
-        assert_eq!((seen, left), (fingerprint, 3));
-        user.send(Action::Password(tls::otp(&secret, tls::window(start))))?;
-        match next(&operator)? {
+        assert_eq!(operator_address, invite.address);
+        assert!(matches!(next(&invite.operator)?, Notice::Peer(_)));
+        match next(&invite.operator)? {
             Notice::RequestControl => {}
             Notice::Ended(message) => bail!("Operator authentication failed: {message}"),
             _ => bail!("No control request"),
         }
         assert_eq!(client.captures.load(Ordering::SeqCst), 0);
-        operator.send(Action::Approve)?;
-        let Notice::RequestShare(displays) = next(&user)? else {
+        invite.operator.send(Action::Approve)?;
+        let Notice::RequestShare(seen) = next(&user)? else {
             bail!("Missing approval step")
         };
-        assert_eq!(displays, [LEFT, RIGHT]);
+        assert_eq!(seen, invite.fingerprint);
         assert_eq!(client.captures.load(Ordering::SeqCst), 0);
-        Ok((operator, user))
-    }
-
-    fn connect_only(client: &FakeDesktop) -> Result<(Session, Session, tls::Secret, Instant)> {
-        let operator = Session::listen(egui::Context::default(), "127.0.0.1:0".parse()?)?;
-        let Notice::Listening {
-            address,
-            secret,
-            start,
-            ..
-        } = next(&operator)?
-        else {
-            bail!("Missing invitation")
-        };
-        let user = Session::share(
-            egui::Context::default(),
-            address.ip().to_string(),
-            address.port(),
-            client.clone(),
-        )?;
-        assert!(matches!(next(&user)?, Notice::Peer(_)));
-        assert!(matches!(next(&operator)?, Notice::Peer(_)));
-        assert!(matches!(next(&operator)?, Notice::Challenge));
-        assert!(matches!(next(&user)?, Notice::NeedPassword { left: 3, .. }));
-        Ok((operator, user, secret, start))
+        Ok((invite.operator, user))
     }
 
     #[test]
-    fn three_wrong_passwords_lock_the_invitation_and_never_capture() -> Result<()> {
+    fn wrong_password_is_refused_but_the_invitation_survives() -> Result<()> {
         let client = FakeDesktop::default();
-        let (operator, user, secret, start) = connect_only(&client)?;
-        let good = tls::otp(&secret, tls::window(start));
-        for expected_left in [2, 1] {
-            user.send(Action::Password(good ^ 1))?;
-            let Notice::NeedPassword { left, .. } = next(&user)? else {
-                bail!("No retry prompt")
-            };
-            assert_eq!(left, expected_left);
-        }
-        user.send(Action::Password(good ^ 1))?;
-        let Notice::Ended(reason) = next(&operator)? else {
-            bail!("Operator continued after three wrong passwords")
+        let invite = Invite::new()?;
+        let bad = invite.join(invite.password() ^ 1, &client)?;
+        assert!(matches!(next(&bad)?, Notice::Peer(_)));
+        let Notice::Ended(reason) = next(&bad)? else {
+            bail!("Wrong password was accepted")
         };
-        assert!(reason.contains("Too many wrong passwords"));
-        let Notice::Ended(reason) = next(&user)? else {
-            bail!("Sharing PC continued after lockout")
+        assert!(reason.contains("Wrong or expired password"));
+        let Notice::Failed(message) = next(&invite.operator)? else {
+            bail!("Operator did not report the refusal")
         };
-        assert!(reason.contains("Too many wrong passwords"));
+        assert!(message.contains("2 tries left"));
+        let good = invite.join(invite.password(), &client)?;
+        assert!(matches!(next(&good)?, Notice::Peer(_)));
+        assert!(matches!(next(&invite.operator)?, Notice::Peer(_)));
+        assert!(matches!(next(&invite.operator)?, Notice::RequestControl));
         assert_eq!(client.captures.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
     #[test]
-    fn a_typo_then_the_right_password_reaches_approval() -> Result<()> {
+    fn three_failed_connections_end_the_invitation() -> Result<()> {
         let client = FakeDesktop::default();
-        let (operator, user, secret, start) = connect_only(&client)?;
-        let good = tls::otp(&secret, tls::window(start));
-        user.send(Action::Password(good ^ 1))?;
-        assert!(matches!(next(&user)?, Notice::NeedPassword { left: 2, .. }));
-        user.send(Action::Password(good))?;
-        assert!(matches!(next(&operator)?, Notice::RequestControl));
+        let invite = Invite::new()?;
+        let wrong = invite.password() ^ 1;
+        for _ in 0..3 {
+            let user = invite.join(wrong, &client)?;
+            assert!(matches!(next(&user)?, Notice::Peer(_)));
+            assert!(matches!(next(&user)?, Notice::Ended(_)));
+        }
+        loop {
+            match next(&invite.operator)? {
+                Notice::Failed(_) => {}
+                Notice::Ended(reason) => {
+                    assert!(reason.contains("Too many failed connections"));
+                    break;
+                }
+                _ => bail!("Unexpected operator notice"),
+            }
+        }
         assert_eq!(client.captures.load(Ordering::SeqCst), 0);
         Ok(())
     }
