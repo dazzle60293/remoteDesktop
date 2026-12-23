@@ -15,7 +15,7 @@ use rustls::{ServerConnection, StreamOwned};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
-const MIN_PERIOD: Duration = Duration::from_millis(40);
+const MIN_PERIOD: Duration = Duration::from_millis(16);
 const ACCEPT: u8 = 1;
 const PASS_OK: u8 = 1;
 const PASS_BAD: u8 = 0;
@@ -210,6 +210,20 @@ struct Worker {
     actions: Receiver<Action>,
     cancel: Cancel,
     ctx: egui::Context,
+}
+
+/// Appends frame timings to `%TEMP%\\RemoteDesk-perf.log` on the sharing PC.
+fn perf_log(line: &str) {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("RemoteDesk-perf.log"))
+    {
+        let _ = writeln!(file, "{line}");
+    }
 }
 
 fn timeout(tcp: &TcpStream, timeout: Duration) -> Result<()> {
@@ -414,6 +428,9 @@ impl Worker {
                     self.cancel.check()?;
                     desktop.capture(m)
                 })?;
+            }
+            if let Some(line) = encoder.stats.report() {
+                perf_log(&line);
             }
             thread::sleep(MIN_PERIOD.saturating_sub(start.elapsed()));
         }

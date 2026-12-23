@@ -12,6 +12,9 @@ Use this only on a private, trusted LAN or WLAN or a VPN. Connecting starts shar
 2. On the client PC, choose **Share this PC**. Enter the operator address as `host:port` (for example `192.168.1.23:28000`; the port defaults to 45880) and the current password, then click **Connect**.
 3. A correct password starts sharing all displays with remote control at once. There are no approval buttons. The sharing window shows the operator fingerprint, the **Stop sharing** button and the Ctrl+Shift+F8 stop key, and it can be minimized.
 
+Operator view: **Fill** stretches the remote screen to the whole window (like RDP smart sizing); in full screen the toolbars appear only when the pointer touches the top edge, and Esc leaves full screen.
+The sharing PC appends frame timings (fps, capture, diff, encode, KB/s) to `%TEMP%\RemoteDesk-perf.log` about every two seconds.
+
 A wrong or expired password is refused and the operator keeps listening. Three refused connections end the invitation. Unused invitations expire after five minutes.
 Each invitation uses a new TLS 1.3 certificate. The client does not pin it, so the 32-bit password proves only that the client saw the operator's screen. Compare the two fingerprints to rule out a man in the middle, and do not use this on an untrusted network.
 

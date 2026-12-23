@@ -178,6 +178,88 @@ fn draw_cursor(dc: HDC, monitor: &Monitor) -> Result<()> {
     )
 }
 
+/// A reusable top-down 32-bit DIB section selected into a memory DC.
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    prior: HGDIOBJ,
+    bits: *const u8,
+    width: i32,
+    height: i32,
+}
+
+impl Surface {
+    fn new(screen: HDC, width: i32, height: i32) -> Result<Self> {
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+        ensure!(
+            !bitmap.is_null() && !bits.is_null(),
+            "Cannot allocate the display bitmap"
+        );
+        let dc = unsafe { CreateCompatibleDC(screen) };
+        if dc.is_null() {
+            unsafe { DeleteObject(bitmap) };
+            return Err(Error::last_os_error()).context("Cannot create a capture device context");
+        }
+        let prior = unsafe { SelectObject(dc, bitmap) };
+        if prior.is_null() {
+            unsafe {
+                DeleteDC(dc);
+                DeleteObject(bitmap);
+            }
+            return Err(Error::last_os_error()).context("Cannot select the display bitmap");
+        }
+        Ok(Self {
+            dc,
+            bitmap,
+            prior,
+            bits: bits.cast(),
+            width,
+            height,
+        })
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.prior);
+            DeleteDC(self.dc);
+            DeleteObject(self.bitmap);
+        }
+    }
+}
+
+thread_local! {
+    // Allocating a screen-sized bitmap every frame dominated capture time.
+    static SURFACES: std::cell::RefCell<Vec<Surface>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Converts GDI's BGRX rows to packed RGB.
+fn bgrx_to_rgb(src: &[u8], out: &mut [u8]) {
+    for (rgb, bgrx) in out
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        *rgb = [bgrx[2], bgrx[1], bgrx[0]];
+    }
+}
+
 pub fn capture(monitor: &Monitor) -> Result<Vec<u8>> {
     session_available()?;
     let width = i32::try_from(monitor.width)?;
@@ -186,22 +268,25 @@ pub fn capture(monitor: &Monitor) -> Result<Vec<u8>> {
     let screen = unsafe { GetDC(null_mut()) };
     ensure!(!screen.is_null(), "No screen device context");
     let _screen = Cleanup("ReleaseDC", || unsafe { ReleaseDC(null_mut(), screen) });
-    let bitmap = unsafe { CreateCompatibleBitmap(screen, width, height) };
-    ensure!(!bitmap.is_null(), "Cannot allocate the display bitmap");
-    let _bitmap = Cleanup("Delete display bitmap", || unsafe { DeleteObject(bitmap) });
-    {
-        let dc = unsafe { CreateCompatibleDC(screen) };
-        ensure!(!dc.is_null(), "Cannot create a capture device context");
-        let _dc = Cleanup("DeleteDC", || unsafe { DeleteDC(dc) });
-        let prior = unsafe { SelectObject(dc, bitmap) };
-        ensure!(!prior.is_null(), "Cannot select the display bitmap");
-        let _restore = Cleanup("Restore display bitmap", || unsafe {
-            (!SelectObject(dc, prior).is_null()) as i32
-        });
+    let pixels = width as usize * height as usize;
+    let mut rgb = vec![0; pixels * 3];
+    SURFACES.with(|cell| -> Result<()> {
+        let mut surfaces = cell.borrow_mut();
+        let index = match surfaces
+            .iter()
+            .position(|s| s.width == width && s.height == height)
+        {
+            Some(index) => index,
+            None => {
+                surfaces.push(Surface::new(screen, width, height)?);
+                surfaces.len() - 1
+            }
+        };
+        let surface = &surfaces[index];
         check(
             unsafe {
                 BitBlt(
-                    dc,
+                    surface.dc,
                     0,
                     0,
                     width,
@@ -214,56 +299,15 @@ pub fn capture(monitor: &Monitor) -> Result<Vec<u8>> {
             },
             "Windows cannot capture this display",
         )?;
-        draw_cursor(dc, monitor)?;
-    }
-
-    // GetDIBits requires a deselected bitmap. Negative height requests top-down rows.
-    let mut info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 24,
-            biCompression: BI_RGB,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let row = width as usize * 3;
-    let stride = row.next_multiple_of(4);
-    let mut bytes = vec![0; stride * height as usize];
-    let rows = unsafe {
-        GetDIBits(
-            screen,
-            bitmap,
-            0,
-            monitor.height,
-            bytes.as_mut_ptr().cast(),
-            &mut info,
-            DIB_RGB_COLORS,
-        )
-    };
-    ensure!(
-        rows == height,
-        "Windows only returned {rows} of {height} display rows"
-    );
+        draw_cursor(surface.dc, monitor)?;
+        // The DIB memory is only coherent once GDI's batched drawing has finished.
+        unsafe { GdiFlush() };
+        let source = unsafe { std::slice::from_raw_parts(surface.bits, pixels * 4) };
+        bgrx_to_rgb(source, &mut rgb);
+        Ok(())
+    })?;
     session_available()?;
-    pack_rgb(&mut bytes, row, stride);
-    Ok(bytes)
-}
-
-fn pack_rgb(bytes: &mut Vec<u8>, row: usize, stride: usize) {
-    if stride != row {
-        let height = bytes.len() / stride;
-        for y in 1..height {
-            bytes.copy_within(y * stride..y * stride + row, y * row);
-        }
-        bytes.truncate(row * height);
-    }
-    for bgr in bytes.as_chunks_mut::<3>().0 {
-        bgr.swap(0, 2);
-    }
+    Ok(rgb)
 }
 
 fn absolute_axis(point: i32, origin: i32, extent: i32) -> Result<i32> {
@@ -463,9 +507,10 @@ mod tests {
     }
 
     #[test]
-    fn gdi_padding_does_not_shift_subsequent_pixel_rows() {
-        let mut bytes = vec![3, 2, 1, 6, 5, 4, 0, 0, 9, 8, 7, 12, 11, 10, 0, 0];
-        pack_rgb(&mut bytes, 6, 8);
-        assert_eq!(bytes, (1..=12).collect::<Vec<_>>());
+    fn bgrx_rows_become_packed_rgb_without_the_padding_byte() {
+        let source = [3, 2, 1, 255, 6, 5, 4, 0, 9, 8, 7, 7, 12, 11, 10, 1];
+        let mut out = [0; 12];
+        bgrx_to_rgb(&source, &mut out);
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 }

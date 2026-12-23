@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use egui::ColorImage;
@@ -230,8 +231,104 @@ pub struct Encoder {
     layout: Vec<Monitor>,
     grid: Vec<Tile>,
     previous: Vec<Vec<u8>>,
+    pub stats: Stats,
+}
+
+/// Rolling timings for the sharing PC's frame loop, reported about every two seconds.
+pub struct Stats {
+    since: Instant,
+    frames: u32,
+    tiles: u32,
+    bytes: usize,
+    capture: Duration,
+    diff: Duration,
+    encode: Duration,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            tiles: 0,
+            bytes: 0,
+            capture: Duration::ZERO,
+            diff: Duration::ZERO,
+            encode: Duration::ZERO,
+        }
+    }
+
+    /// A one-line summary once two seconds have passed, then the counters restart.
+    pub fn report(&mut self) -> Option<String> {
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs < 2.0 || self.frames == 0 {
+            return None;
+        }
+        let n = f64::from(self.frames);
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0 / n;
+        let line = format!(
+            "{:.1} fps  capture {:.1} ms  diff {:.1} ms  encode {:.1} ms  {:.1} tiles/frame  {:.0} KB/s",
+            n / secs,
+            ms(self.capture),
+            ms(self.diff),
+            ms(self.encode),
+            f64::from(self.tiles) / n,
+            self.bytes as f64 / 1024.0 / secs,
+        );
+        *self = Self::new();
+        Some(line)
+    }
+}
+
+struct Job {
+    index: usize,
+    width: usize,
+    height: usize,
     rgb: Vec<u8>,
-    jpeg: Vec<u8>,
+}
+
+const QUALITY: u8 = 75;
+
+fn encode_job(job: &Job) -> Result<Vec<u8>> {
+    let mut jpeg = Vec::with_capacity(job.rgb.len() / 6);
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, QUALITY);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+    encoder.encode(
+        &job.rgb,
+        job.width as u16,
+        job.height as u16,
+        jpeg_encoder::ColorType::Rgb,
+    )?;
+    Ok(jpeg)
+}
+
+/// JPEG-encodes tiles on every core; results keep the order of `jobs`.
+fn encode_all(jobs: &[Job]) -> Result<Vec<Vec<u8>>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(jobs.len())
+        .max(1);
+    if threads == 1 {
+        return jobs.iter().map(encode_job).collect();
+    }
+    let per = jobs.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = jobs
+            .chunks(per)
+            .map(|chunk| {
+                scope.spawn(move || chunk.iter().map(encode_job).collect::<Result<Vec<_>>>())
+            })
+            .collect();
+        let mut all = Vec::with_capacity(jobs.len());
+        for worker in workers {
+            all.extend(
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Encoder thread panicked"))??,
+            );
+        }
+        Ok(all)
+    })
 }
 
 impl Encoder {
@@ -240,8 +337,7 @@ impl Encoder {
             layout: monitors.to_vec(),
             grid: tiles(monitors),
             previous: vec![Vec::new(); monitors.len()],
-            rgb: Vec::with_capacity(TILE * TILE * 3),
-            jpeg: Vec::with_capacity(MAX_JPEG),
+            stats: Stats::new(),
         }
     }
 
@@ -253,9 +349,12 @@ impl Encoder {
     ) -> Result<()> {
         ensure!(monitors == self.layout, "Capture layout changed");
         let mut next = 0;
-        let mut size = 0;
+        let mut jobs = Vec::new();
         for (idx, m) in monitors.iter().enumerate() {
+            let started = Instant::now();
             let image = capture(m)?;
+            self.stats.capture += started.elapsed();
+            let started = Instant::now();
             let stride = m.width as usize * 3;
             ensure!(
                 image.len() == stride * m.height as usize,
@@ -273,32 +372,39 @@ impl Encoder {
                 if !prev.is_empty() && rows.clone().all(|row| image[row.clone()] == prev[row]) {
                     continue;
                 }
-                self.rgb.clear();
+                let mut rgb = Vec::with_capacity(tile.width * tile.height * 3);
                 for row in rows {
-                    self.rgb.extend_from_slice(&image[row]);
+                    rgb.extend_from_slice(&image[row]);
                 }
-                self.jpeg.clear();
-                let mut encoder = jpeg_encoder::Encoder::new(&mut self.jpeg, 85);
-                encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
-                encoder.encode(
-                    &self.rgb,
-                    tile.width as u16,
-                    tile.height as u16,
-                    jpeg_encoder::ColorType::Rgb,
-                )?;
-                size += self.jpeg.len();
-                ensure!(
-                    self.jpeg.len() <= MAX_JPEG && size <= MAX_UPDATE,
-                    "Encoded desktop update too large"
-                );
-                w.write_all(&(index as u16).to_le_bytes())?;
-                w.write_all(&(self.jpeg.len() as u32).to_le_bytes())?;
-                w.write_all(&self.jpeg)?;
+                jobs.push(Job {
+                    index,
+                    width: tile.width,
+                    height: tile.height,
+                    rgb,
+                });
             }
             self.previous[idx] = image;
+            self.stats.diff += started.elapsed();
+        }
+        let started = Instant::now();
+        let encoded = encode_all(&jobs)?;
+        self.stats.encode += started.elapsed();
+        let mut size = 0;
+        for (job, jpeg) in jobs.iter().zip(&encoded) {
+            size += jpeg.len();
+            ensure!(
+                jpeg.len() <= MAX_JPEG && size <= MAX_UPDATE,
+                "Encoded desktop update too large"
+            );
+            w.write_all(&(job.index as u16).to_le_bytes())?;
+            w.write_all(&(jpeg.len() as u32).to_le_bytes())?;
+            w.write_all(jpeg)?;
         }
         w.write_all(&END_FRAME.to_le_bytes())?;
         w.flush()?;
+        self.stats.frames += 1;
+        self.stats.tiles += jobs.len() as u32;
+        self.stats.bytes += size;
         Ok(())
     }
 }

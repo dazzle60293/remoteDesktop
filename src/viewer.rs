@@ -41,6 +41,20 @@ impl Screen {
     }
 }
 
+/// False in full screen unless the pointer touches the top edge, so the picture can fill
+/// the display. Esc always leaves full screen.
+pub fn show_bars(ctx: &Context) -> bool {
+    if ctx.input(|i| i.viewport().fullscreen != Some(true)) {
+        return true;
+    }
+    let id = egui::Id::new("remote-desk-bars");
+    let was = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let y = ctx.input(|i| i.pointer.hover_pos().map(|p| p.y));
+    let now = y.is_some_and(|y| y <= 4.0 || (was && y <= 90.0));
+    ctx.data_mut(|d| d.insert_temp(id, now));
+    now
+}
+
 pub struct Viewer {
     screens: Vec<Screen>,
     view: View,
@@ -79,7 +93,9 @@ impl Viewer {
     pub fn show(&mut self, ctx: &Context) -> Vec<Input> {
         let mut events = Vec::new();
         let previous = self.view;
-        egui::TopBottomPanel::top("screens").show(ctx, |ui| {
+        let bars = show_bars(ctx);
+        egui::TopBottomPanel::top("screens")
+            .show_animated(ctx, bars, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.view, View::Combined, "All monitors");
                 if self.screens.len() > 1 {
@@ -103,7 +119,7 @@ impl Viewer {
             });
         });
         if self.view != previous {
-            self.zoom = Zoom::fit();
+            self.zoom.reset();
             self.controls.release(&mut events);
         }
         let screens = match self.view {
@@ -168,6 +184,8 @@ struct Zoom {
     factor: f32,
     offset: Vec2,
     panning: bool,
+    /// Stretch the remote screen to the whole canvas, like RDP smart sizing.
+    stretch: bool,
 }
 
 impl Zoom {
@@ -176,20 +194,32 @@ impl Zoom {
             factor: 1.0,
             offset: Vec2::ZERO,
             panning: false,
+            stretch: false,
         }
+    }
+
+    /// Back to fit, keeping the Fill choice.
+    fn reset(&mut self) {
+        let stretch = self.stretch;
+        *self = Self::fit();
+        self.stretch = stretch;
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         if ui.button("Fit").clicked() {
-            *self = Self::fit();
+            self.reset();
         }
+        ui.toggle_value(&mut self.stretch, "Fill").on_hover_text(
+            "Stretch the remote screen to fill the window, like RDP. Removes the black bars; \
+             the picture is slightly distorted when the aspect ratios differ.",
+        );
         ui.add(
             egui::Slider::new(&mut self.factor, 1.0..=5.0)
                 .suffix("×")
                 .fixed_decimals(1),
         );
         if self.factor == 1.0 {
-            *self = Self::fit();
+            self.reset();
         } else {
             ui.toggle_value(&mut self.panning, "Pan")
                 .on_hover_text("Drag the view. Turn Pan off to resume control.");
@@ -200,6 +230,9 @@ impl Zoom {
         let bounds = screens
             .iter()
             .fold(Rect::NOTHING, |r, screen| r.union(screen.rect()));
+        if self.stretch {
+            return egui::emath::RectTransform::from_to(bounds, canvas);
+        }
         let fit = (canvas.width() / bounds.width()).min(canvas.height() / bounds.height());
         let size = bounds.size() * fit * self.factor;
         let limit = ((size - canvas.size()) * 0.5).max(Vec2::ZERO);

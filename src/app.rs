@@ -9,7 +9,7 @@ use egui::{
 };
 
 use crate::session::{Action, Notice, Session};
-use crate::viewer::Viewer;
+use crate::viewer::{Viewer, show_bars};
 use crate::{desktop, hotkey, protocol::MAX_TEXT, tls};
 
 const NAVY: Color32 = Color32::from_rgb(21, 36, 61);
@@ -429,7 +429,7 @@ impl App {
     fn active(&mut self, ctx: &Context) -> Result<()> {
         let sharing = matches!(self.screen, Screen::Sharing);
         let mut stop = false;
-        egui::TopBottomPanel::top("session").show(ctx, |ui| {
+        egui::TopBottomPanel::top("session").show_animated(ctx, show_bars(ctx), |ui| {
             ui.horizontal_wrapped(|ui| {
                 let label = if sharing {
                     "Stop sharing"
