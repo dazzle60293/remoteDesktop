@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod app;
+#[cfg(any(windows, test))]
+mod clip;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
@@ -16,6 +18,8 @@ mod session;
 mod tls;
 #[cfg(any(windows, test))]
 mod viewer;
+#[cfg(windows)]
+mod winclip;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

@@ -15,6 +15,11 @@ Use this only on a private, trusted LAN or WLAN or a VPN. Connecting starts shar
 Operator view: **Fill** stretches the remote screen to the whole window (like RDP smart sizing); in full screen the toolbars appear only when the pointer touches the top edge, and Esc leaves full screen.
 The sharing PC appends frame timings (fps, capture, diff, encode, KB/s) to `%TEMP%\RemoteDesk-perf.log` about every two seconds.
 
+Clipboard and files (either direction, while connected):
+- **Sync clipboard** (toolbar, on by default) sends text you copy after connecting to the other PC's clipboard, up to 256 KB. Text copied before connecting is never sent.
+- **Send file…** or drag files or folders onto the window. They arrive in `Downloads\RemoteDesk` on the other PC; **Open folder** shows them. Limits: 10,000 files and 512 MB per transfer. Names are validated (no `..`, drive letters or reserved Windows names), existing files are never overwritten (a ` (1)` suffix is added), and symlinks are skipped.
+- Automatic Explorer-style Ctrl+C / Ctrl+V of files is not implemented.
+
 A wrong or expired password is refused and the operator keeps listening. Three refused connections end the invitation. Unused invitations expire after five minutes.
 Each invitation uses a new TLS 1.3 certificate. The client does not pin it, so the 32-bit password proves only that the client saw the operator's screen. Compare the two fingerprints to rule out a man in the middle, and do not use this on an untrusted network.
 

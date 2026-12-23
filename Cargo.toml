@@ -23,7 +23,8 @@ eframe = { version = "0.31.1", default-features = false, features = ["default_fo
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse", "Win32_System_StationsAndDesktops",
-    "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_Security"
+    "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_Security",
+    "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Controls_Dialogs"
 ] }
 
 [profile.release]

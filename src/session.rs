@@ -1,12 +1,15 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io::{BufWriter, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::clip::{self, Clip, Inbox, Outbox};
 use crate::protocol::{self, Decoder, Encoder, Input, Monitor, Patch};
 use crate::tls::{self, Invitation};
 use anyhow::{Context, Result, bail, ensure};
@@ -39,6 +42,15 @@ pub enum Notice {
     Viewing(Vec<Monitor>),
     Image(Patch),
     Text(String),
+    /// The peer copied text and clipboard sync is on.
+    ClipText(String),
+    /// Progress, completion or failure of a file transfer, in words.
+    ClipStatus(String),
+    /// Received files are complete in `folder`.
+    ClipSaved {
+        count: usize,
+        folder: PathBuf,
+    },
     Ended(String),
 }
 
@@ -46,6 +58,10 @@ pub enum Action {
     Approve,
     Input(Vec<Input>),
     Text(String),
+    /// New clipboard text to send to the peer.
+    ClipText(String),
+    /// Files or folders to send to the peer.
+    SendFiles(Vec<PathBuf>),
 }
 
 #[derive(Clone)]
@@ -112,8 +128,8 @@ impl Session {
             .map_err(|e| anyhow::anyhow!("Session cannot process updates: {e}"))
     }
 
-    pub fn listen(ctx: egui::Context, address: SocketAddr) -> Result<Self> {
-        Self::spawn(ctx, move |worker| worker.listen(address))
+    pub fn listen(ctx: egui::Context, address: SocketAddr, root: PathBuf) -> Result<Self> {
+        Self::spawn(ctx, root, move |worker| worker.listen(address))
     }
 
     pub fn share(
@@ -121,9 +137,10 @@ impl Session {
         host: String,
         port: u16,
         password: u32,
+        root: PathBuf,
         desktop: impl Desktop + Send + 'static,
     ) -> Result<Self> {
-        Self::spawn(ctx, move |worker| {
+        Self::spawn(ctx, root, move |worker| {
             let addresses = (host.as_str(), port)
                 .to_socket_addrs()
                 .context("Cannot resolve server address")?;
@@ -142,6 +159,7 @@ impl Session {
 
     fn spawn(
         ctx: egui::Context,
+        root: PathBuf,
         run: impl FnOnce(&Worker) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let (tx, notices) = mpsc::sync_channel(40);
@@ -155,6 +173,7 @@ impl Session {
             actions: rx,
             cancel: cancel.clone(),
             ctx,
+            clip: RefCell::new(ClipState::new(root)),
         };
         let thread = thread::Builder::new()
             .name("desktop-session".into())
@@ -205,11 +224,32 @@ impl Desktop for crate::desktop::Controls {
     }
 }
 
+struct ClipState {
+    outbox: Option<Outbox>,
+    inbox: Inbox,
+    queue: VecDeque<Clip>,
+    text: Option<String>,
+    decile: u64,
+}
+
+impl ClipState {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            outbox: None,
+            inbox: Inbox::new(root),
+            queue: VecDeque::new(),
+            text: None,
+            decile: 0,
+        }
+    }
+}
+
 struct Worker {
     notices: SyncSender<Notice>,
     actions: Receiver<Action>,
     cancel: Cancel,
     ctx: egui::Context,
+    clip: RefCell<ClipState>,
 }
 
 /// Appends frame timings to `%TEMP%\\RemoteDesk-perf.log` on the sharing PC.
@@ -355,13 +395,15 @@ impl Worker {
         self.notify(Notice::Viewing(monitors))?;
         loop {
             self.cancel.check()?;
-            let (events, text) = self.outgoing()?;
+            let (events, text, clip) = self.outgoing()?;
             let mut request = Vec::with_capacity(events.len() * 8 + text.len() + 4);
             protocol::write_input(&mut request, &events)?;
             protocol::write_text(&mut request, &text)?;
+            clip::write_clip(&mut request, clip.as_ref())?;
             stream.write_all(&request)?;
             stream.flush()?;
             self.receive_text(&mut stream)?;
+            self.receive_clip(&mut stream)?;
             decoder.frame(&mut stream, |patch| self.notify(Notice::Image(patch)))?;
         }
     }
@@ -410,6 +452,7 @@ impl Worker {
             self.cancel.check()?;
             let events = protocol::read_input(stream, monitors)?;
             self.receive_text(stream)?;
+            self.receive_clip(stream)?;
             let start = Instant::now();
             ensure!(
                 desktop.layout()? == monitors,
@@ -419,11 +462,12 @@ impl Worker {
                 self.cancel.check()?;
                 desktop.input(event, monitors)?;
             }
-            let (events, text) = self.outgoing()?;
+            let (events, text, clip) = self.outgoing()?;
             ensure!(events.is_empty(), "Only the operator can send input");
             {
                 let mut writer = BufWriter::with_capacity(64 * 1024, &mut *stream);
                 protocol::write_text(&mut writer, &text)?;
+                clip::write_clip(&mut writer, clip.as_ref())?;
                 encoder.frame(&mut writer, monitors, |m| {
                     self.cancel.check()?;
                     desktop.capture(m)
@@ -444,12 +488,119 @@ impl Worker {
         Ok(())
     }
 
-    fn outgoing(&self) -> Result<(Vec<Input>, String)> {
+    fn status(&self, text: impl Into<String>) -> Result<()> {
+        self.notify(Notice::ClipStatus(text.into()))
+    }
+
+    fn start_send(&self, paths: &[PathBuf]) -> Result<()> {
+        let id = tls::random_u64()?;
+        match Outbox::new(id, paths) {
+            Ok(outbox) => {
+                let message = format!(
+                    "Sending {} file(s), {}…",
+                    outbox.count(),
+                    clip::human(outbox.total())
+                );
+                {
+                    let mut state = self.clip.borrow_mut();
+                    if let Some(old) = state.outbox.replace(outbox) {
+                        state.queue.push_back(Clip::Cancel { id: old.id() });
+                    }
+                    state.decile = 0;
+                }
+                self.status(message)
+            }
+            Err(e) => self.status(format!("Cannot send: {e:#}")),
+        }
+    }
+
+    /// At most one clipboard message per frame: queued replies, then text, then file data.
+    fn next_clip(&self) -> Result<Option<Clip>> {
+        let mut state = self.clip.borrow_mut();
+        if let Some(queued) = state.queue.pop_front() {
+            return Ok(Some(queued));
+        }
+        if let Some(text) = state.text.take() {
+            return Ok(Some(Clip::Text(text)));
+        }
+        let Some(mut outbox) = state.outbox.take() else {
+            return Ok(None);
+        };
+        let id = outbox.id();
+        match outbox.next() {
+            Ok(Some(clip)) => {
+                let percent = outbox.sent() * 100 / outbox.total().max(1);
+                let count = outbox.count();
+                let progressed = percent / 10 > state.decile;
+                state.decile = state.decile.max(percent / 10);
+                state.outbox = Some(outbox);
+                drop(state);
+                if progressed {
+                    self.status(format!("Sending {count} file(s): {percent}%"))?;
+                }
+                Ok(Some(clip))
+            }
+            Ok(None) => {
+                let count = outbox.count();
+                drop(state);
+                self.status(format!("Sent {count} file(s)"))?;
+                Ok(None)
+            }
+            Err(e) => {
+                drop(state);
+                self.status(format!("Send failed: {e:#}"))?;
+                Ok(Some(Clip::Cancel { id }))
+            }
+        }
+    }
+
+    fn receive_clip(&self, r: &mut impl Read) -> Result<()> {
+        let Some(message) = clip::read_clip(r)? else {
+            return Ok(());
+        };
+        let id = match &message {
+            Clip::Text(text) => return self.notify(Notice::ClipText(text.clone())),
+            Clip::Begin { id, .. } | Clip::Chunk { id, .. } | Clip::Cancel { id } => *id,
+        };
+        let outcome = self.clip.borrow_mut().inbox.handle(message);
+        match outcome {
+            Ok(Some(clip::Event::Started { count, total })) => self.status(format!(
+                "Receiving {count} file(s), {}…",
+                clip::human(total)
+            )),
+            Ok(Some(clip::Event::Progress { done, total })) => {
+                self.status(format!("Receiving: {}%", done * 100 / total.max(1)))
+            }
+            Ok(Some(clip::Event::Finished { count, root })) => self.notify(Notice::ClipSaved {
+                count,
+                folder: root,
+            }),
+            Ok(Some(clip::Event::Cancelled)) => {
+                self.status("The other side cancelled the transfer")
+            }
+            Ok(None) => Ok(()),
+            Err(e) => {
+                let mut state = self.clip.borrow_mut();
+                state.inbox.abort();
+                state.queue.push_back(Clip::Cancel { id });
+                drop(state);
+                self.status(format!("Receive failed: {e:#}"))
+            }
+        }
+    }
+
+    fn outgoing(&self) -> Result<(Vec<Input>, String, Option<Clip>)> {
         let mut events = Vec::new();
         let mut text = String::new();
         while let Ok(action) = self.actions.try_recv() {
             match action {
                 Action::Approve => bail!("Unexpected approval"),
+                Action::ClipText(text) => {
+                    if text.len() <= clip::MAX_CLIP_TEXT && !text.contains('\0') {
+                        self.clip.borrow_mut().text = Some(text);
+                    }
+                }
+                Action::SendFiles(paths) => self.start_send(&paths)?,
                 Action::Input(batch) => {
                     for e in batch {
                         if matches!(
@@ -471,13 +622,14 @@ impl Worker {
                 }
             }
         }
-        Ok((events, text))
+        Ok((events, text, self.next_clip()?))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::AtomicUsize;
     const LEFT: Monitor = Monitor {
         x: -16,
@@ -525,6 +677,15 @@ mod tests {
     fn next(s: &Session) -> Result<Notice> {
         Ok(s.notices.recv_timeout(Duration::from_secs(4))?)
     }
+    fn scratch(label: &str) -> PathBuf {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "remote-desk-session-{}-{}-{label}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
     struct Invite {
         operator: Session,
         address: SocketAddr,
@@ -534,8 +695,8 @@ mod tests {
     }
 
     impl Invite {
-        fn new() -> Result<Self> {
-            let operator = Session::listen(egui::Context::default(), "127.0.0.1:0".parse()?)?;
+        fn new(root: PathBuf) -> Result<Self> {
+            let operator = Session::listen(egui::Context::default(), "127.0.0.1:0".parse()?, root)?;
             let Notice::Listening {
                 address,
                 fingerprint,
@@ -558,20 +719,29 @@ mod tests {
             tls::otp(&self.secret, tls::window(self.start))
         }
 
-        fn join(&self, password: u32, client: &FakeDesktop) -> Result<Session> {
+        fn join(&self, password: u32, client: &FakeDesktop, root: PathBuf) -> Result<Session> {
             Session::share(
                 egui::Context::default(),
                 self.address.ip().to_string(),
                 self.address.port(),
                 password,
+                root,
                 client.clone(),
             )
         }
     }
 
     fn pair(client: FakeDesktop) -> Result<(Session, Session)> {
-        let invite = Invite::new()?;
-        let user = invite.join(invite.password(), &client)?;
+        pair_in(client, scratch("operator"), scratch("sharing"))
+    }
+
+    fn pair_in(
+        client: FakeDesktop,
+        operator: PathBuf,
+        sharing: PathBuf,
+    ) -> Result<(Session, Session)> {
+        let invite = Invite::new(operator)?;
+        let user = invite.join(invite.password(), &client, sharing)?;
         let Notice::Peer(operator_address) = next(&user)? else {
             bail!("Missing server address")
         };
@@ -595,8 +765,8 @@ mod tests {
     #[test]
     fn wrong_password_is_refused_but_the_invitation_survives() -> Result<()> {
         let client = FakeDesktop::default();
-        let invite = Invite::new()?;
-        let bad = invite.join(invite.password() ^ 1, &client)?;
+        let invite = Invite::new(scratch("operator"))?;
+        let bad = invite.join(invite.password() ^ 1, &client, scratch("sharing"))?;
         assert!(matches!(next(&bad)?, Notice::Peer(_)));
         let Notice::Ended(reason) = next(&bad)? else {
             bail!("Wrong password was accepted")
@@ -606,7 +776,7 @@ mod tests {
             bail!("Operator did not report the refusal")
         };
         assert!(message.contains("2 tries left"));
-        let good = invite.join(invite.password(), &client)?;
+        let good = invite.join(invite.password(), &client, scratch("sharing"))?;
         assert!(matches!(next(&good)?, Notice::Peer(_)));
         assert!(matches!(next(&invite.operator)?, Notice::Peer(_)));
         assert!(matches!(next(&invite.operator)?, Notice::RequestControl));
@@ -617,10 +787,10 @@ mod tests {
     #[test]
     fn three_failed_connections_end_the_invitation() -> Result<()> {
         let client = FakeDesktop::default();
-        let invite = Invite::new()?;
+        let invite = Invite::new(scratch("operator"))?;
         let wrong = invite.password() ^ 1;
         for _ in 0..3 {
-            let user = invite.join(wrong, &client)?;
+            let user = invite.join(wrong, &client, scratch("sharing"))?;
             assert!(matches!(next(&user)?, Notice::Peer(_)));
             assert!(matches!(next(&user)?, Notice::Ended(_)));
         }
@@ -635,6 +805,94 @@ mod tests {
             }
         }
         assert_eq!(client.captures.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    fn wait_for<T>(s: &Session, mut pick: impl FnMut(Notice) -> Option<T>) -> Result<T> {
+        for _ in 0..600 {
+            if let Some(found) = pick(next(s)?) {
+                return Ok(found);
+            }
+        }
+        bail!("Expected notice never arrived")
+    }
+
+    fn live(client: &FakeDesktop) -> Result<(Session, Session, PathBuf, PathBuf)> {
+        let (operator_root, sharing_root) = (scratch("operator-recv"), scratch("sharing-recv"));
+        let (operator, user) =
+            pair_in(client.clone(), operator_root.clone(), sharing_root.clone())?;
+        user.send(Action::Approve)?;
+        assert!(matches!(next(&user)?, Notice::Sharing));
+        assert!(matches!(next(&operator)?, Notice::Viewing(_)));
+        Ok((operator, user, operator_root, sharing_root))
+    }
+
+    #[test]
+    fn clipboard_text_flows_both_ways() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, _, _) = live(&client)?;
+        operator.send(Action::ClipText("from operator é".into()))?;
+        let got = wait_for(&user, |n| match n {
+            Notice::ClipText(t) => Some(t),
+            _ => None,
+        })?;
+        assert_eq!(got, "from operator é");
+        user.send(Action::ClipText("from sharing".into()))?;
+        let got = wait_for(&operator, |n| match n {
+            Notice::ClipText(t) => Some(t),
+            _ => None,
+        })?;
+        assert_eq!(got, "from sharing");
+        Ok(())
+    }
+
+    #[test]
+    fn files_transfer_in_both_directions_through_the_session() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, operator_root, sharing_root) = live(&client)?;
+        let src = scratch("files");
+        fs::create_dir_all(src.join("folder"))?;
+        let big: Vec<u8> = (0..clip::CHUNK * 2 + 777)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(src.join("big.bin"), &big)?;
+        fs::write(src.join("folder/inner.txt"), "inside")?;
+        operator.send(Action::SendFiles(vec![
+            src.join("big.bin"),
+            src.join("folder"),
+        ]))?;
+        let saved = wait_for(&user, |n| match n {
+            Notice::ClipSaved { count, folder } => Some((count, folder)),
+            _ => None,
+        })?;
+        assert_eq!(saved, (2, sharing_root.clone()));
+        assert_eq!(fs::read(sharing_root.join("big.bin"))?, big);
+        assert_eq!(fs::read(sharing_root.join("folder/inner.txt"))?, b"inside");
+        fs::write(src.join("reply.txt"), "back")?;
+        user.send(Action::SendFiles(vec![src.join("reply.txt")]))?;
+        let saved = wait_for(&operator, |n| match n {
+            Notice::ClipSaved { count, folder } => Some((count, folder)),
+            _ => None,
+        })?;
+        assert_eq!(saved, (1, operator_root.clone()));
+        assert_eq!(fs::read(operator_root.join("reply.txt"))?, b"back");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsendable_selection_reports_and_keeps_the_session_alive() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, _, _) = live(&client)?;
+        operator.send(Action::SendFiles(vec![PathBuf::from(
+            "/definitely/not/here",
+        )]))?;
+        let status = wait_for(&operator, |n| match n {
+            Notice::ClipStatus(s) => Some(s),
+            _ => None,
+        })?;
+        assert!(status.starts_with("Cannot send"));
+        operator.send(Action::Text("still alive".into()))?;
+        assert!(wait_for(&user, |n| matches!(n, Notice::Text(_)).then_some(())).is_ok());
         Ok(())
     }
 

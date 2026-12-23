@@ -35,6 +35,14 @@ fn fingerprint_of(cert_hash: &[u8]) -> String {
 pub const OTP_PERIOD: Duration = Duration::from_secs(60);
 pub type Secret = [u8; 32];
 
+pub fn random_u64() -> Result<u64> {
+    let mut bytes = [0; 8];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Could not generate a transfer id"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 pub fn new_secret() -> Result<Secret> {
     let mut secret = [0; 32];
     SystemRandom::new()

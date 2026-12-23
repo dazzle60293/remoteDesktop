@@ -10,7 +10,8 @@ use egui::{
 
 use crate::session::{Action, Notice, Session};
 use crate::viewer::{Viewer, show_bars};
-use crate::{desktop, hotkey, protocol::MAX_TEXT, tls};
+use crate::winclip;
+use crate::{clip, desktop, hotkey, protocol::MAX_TEXT, tls};
 
 const NAVY: Color32 = Color32::from_rgb(21, 36, 61);
 const BLUE: Color32 = Color32::from_rgb(28, 84, 198);
@@ -81,6 +82,10 @@ struct App {
     port: String,
     product: String,
     fingerprint: String,
+    sync_clip: bool,
+    clip_seen: u32,
+    clip_status: String,
+    saved_folder: Option<std::path::PathBuf>,
     otp: Option<(tls::Secret, Instant)>,
     session: Option<Session>,
     stop_key: Option<hotkey::Hotkey>,
@@ -115,8 +120,8 @@ fn window(ctx: &Context, screen: &Screen) {
     ctx.send_viewport_cmd(Cmd::Minimized(false));
     let (min, size, title) = match screen {
         Screen::Sharing => (
-            [510., 86.],
-            [550., 98.],
+            [510., 110.],
+            [550., 122.],
             "RemoteDesk  |  Sharing all monitors",
         ),
         Screen::Viewing(_) => ([500., 340.], [1024., 680.], "RemoteDesk  |  Control"),
@@ -136,6 +141,10 @@ impl App {
             port: DEFAULT_PORT.to_string(),
             product: String::new(),
             fingerprint: String::new(),
+            sync_clip: true,
+            clip_seen: 0,
+            clip_status: String::new(),
+            saved_folder: None,
             otp: None,
             session: None,
             stop_key: None,
@@ -154,6 +163,8 @@ impl App {
         self.peer.clear();
         self.product.clear();
         self.fingerprint.clear();
+        self.clip_status.clear();
+        self.saved_folder = None;
         self.otp = None;
         self.draft.clear();
         self.received.clear();
@@ -193,6 +204,17 @@ impl App {
                     self.screen = Screen::Wait("Checking the invitation…");
                 }
                 Notice::Failed(message) => self.feedback = message,
+                Notice::ClipText(text) => {
+                    if self.sync_clip && winclip::set_text(&text) {
+                        // Our own write must not be sent straight back.
+                        self.clip_seen = winclip::sequence();
+                    }
+                }
+                Notice::ClipStatus(status) => self.clip_status = status,
+                Notice::ClipSaved { count, folder } => {
+                    self.clip_status = format!("Received {count} file(s) in {}", folder.display());
+                    self.saved_folder = Some(folder);
+                }
                 Notice::RequestControl => {
                     // The sharing user already proved themselves with the one-time password.
                     self.session()?.send(Action::Approve)?;
@@ -205,6 +227,8 @@ impl App {
                     self.stop_key = Some(hotkey::register(move || stop.stop())?);
                     self.session()?.send(Action::Approve)?;
                     self.fingerprint = fingerprint;
+                    // Only text copied after connecting is ever sent.
+                    self.clip_seen = winclip::sequence();
                     self.screen = Screen::Sharing;
                     window(ctx, &self.screen);
                 }
@@ -215,6 +239,7 @@ impl App {
                         monitors.iter().all(|m| m.width <= max && m.height <= max),
                         "Your graphics driver limits display textures to {max} pixels per side"
                     );
+                    self.clip_seen = winclip::sequence();
                     self.screen = Screen::Viewing(Viewer::new(monitors));
                     window(ctx, &self.screen);
                 }
@@ -260,6 +285,7 @@ impl App {
                     host.into(),
                     port,
                     password,
+                    clip::default_root(),
                     desktop::Controls::new(),
                 )?
             }
@@ -270,7 +296,11 @@ impl App {
                     .parse::<u16>()
                     .context("Enter a port between 1 and 65535")?;
                 ensure!(port != 0, "The port must be between 1 and 65535");
-                Session::listen(ctx.clone(), SocketAddr::from(([0, 0, 0, 0], port)))?
+                Session::listen(
+                    ctx.clone(),
+                    SocketAddr::from(([0, 0, 0, 0], port)),
+                    clip::default_root(),
+                )?
             }
         };
         self.feedback.clear();
@@ -426,9 +456,38 @@ impl App {
         Ok(())
     }
 
+    /// Sends newly copied text and any files dropped on the window.
+    fn sync(&mut self, ctx: &Context) -> Result<()> {
+        if self.sync_clip {
+            let seen = winclip::sequence();
+            if seen != self.clip_seen {
+                self.clip_seen = seen;
+                if let Some(text) = winclip::read_text()
+                    && !text.is_empty()
+                    && text.len() <= clip::MAX_CLIP_TEXT
+                    && !text.contains('\0')
+                {
+                    self.session()?.send(Action::ClipText(text))?;
+                }
+            }
+        }
+        let dropped: Vec<_> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.session()?.send(Action::SendFiles(dropped))?;
+        }
+        Ok(())
+    }
+
     fn active(&mut self, ctx: &Context) -> Result<()> {
         let sharing = matches!(self.screen, Screen::Sharing);
         let mut stop = false;
+        let mut pick = false;
         egui::TopBottomPanel::top("session").show_animated(ctx, show_bars(ctx), |ui| {
             ui.horizontal_wrapped(|ui| {
                 let label = if sharing {
@@ -450,13 +509,27 @@ impl App {
                 } else {
                     "Text •"
                 };
+                ui.checkbox(&mut self.sync_clip, "Sync clipboard")
+                    .on_hover_text("Text you copy after connecting is sent to the other PC.");
+                if ui
+                    .button("Send file…")
+                    .on_hover_text("Or drop files or folders onto this window.")
+                    .clicked()
+                {
+                    pick = true;
+                }
+                if let Some(folder) = &self.saved_folder
+                    && ui.button("Open folder").clicked()
+                {
+                    let _ = std::process::Command::new("explorer").arg(folder).spawn();
+                }
                 if ui.button(text).clicked() {
                     self.text_open = !self.text_open;
                     if sharing {
                         let size = if self.text_open {
                             vec2(550., 540.)
                         } else {
-                            vec2(550., 98.)
+                            vec2(550., 122.)
                         };
                         ctx.send_viewport_cmd(Cmd::InnerSize(size));
                     }
@@ -466,7 +539,16 @@ impl App {
                 ui.strong("All displays shared     ·     Ctrl+Shift+F8 to stop");
                 ui.weak(format!("Operator fingerprint {}", self.fingerprint));
             }
+            if !self.clip_status.is_empty() {
+                ui.weak(&self.clip_status);
+            }
         });
+        if pick {
+            let files = winclip::pick_files();
+            if !files.is_empty() {
+                self.session()?.send(Action::SendFiles(files))?;
+            }
+        }
         if stop {
             self.stop(ctx, "Disconnected.".into());
             return Ok(());
@@ -499,6 +581,7 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         if matches!(self.screen, Screen::Sharing | Screen::Viewing(_)) {
+            self.sync(ctx)?;
             return self.active(ctx);
         }
         egui::TopBottomPanel::top("header")
