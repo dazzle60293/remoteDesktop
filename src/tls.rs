@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use ring::digest::{SHA256, digest};
+use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{self, CryptoProvider};
@@ -13,6 +14,7 @@ use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error, ServerConfig, ServerConnection,
     SignatureScheme, StreamOwned, version::TLS13,
 };
+use subtle::ConstantTimeEq;
 
 pub const INVITATION_TTL: Duration = Duration::from_secs(300);
 const SERVER_NAME: &str = "remote-desk.invalid";
@@ -30,23 +32,65 @@ fn fingerprint_of(cert_hash: &[u8]) -> String {
         .join(" ")
 }
 
-/// Two uniform 6-digit operands for the operator's challenge, by rejection sampling.
-pub fn operands() -> Result<(u32, u32)> {
-    const SPAN: u32 = 900_000;
-    let random = SystemRandom::new();
-    let draw = || -> Result<u32> {
-        loop {
-            let mut bytes = [0; 4];
-            random
-                .fill(&mut bytes)
-                .map_err(|_| anyhow::anyhow!("Could not generate a challenge"))?;
-            let value = u32::from_be_bytes(bytes);
-            if value < u32::MAX / SPAN * SPAN {
-                return Ok(100_000 + value % SPAN);
-            }
-        }
-    };
-    Ok((draw()?, draw()?))
+pub const OTP_PERIOD: Duration = Duration::from_secs(60);
+pub type Secret = [u8; 32];
+
+pub fn new_secret() -> Result<Secret> {
+    let mut secret = [0; 32];
+    SystemRandom::new()
+        .fill(&mut secret)
+        .map_err(|_| anyhow::anyhow!("Could not generate a one-time-password secret"))?;
+    Ok(secret)
+}
+
+/// The 4-byte (8 hex digit) one-time password for one-minute window `counter`: HMAC-SHA256 truncated.
+pub fn otp(secret: &Secret, counter: u64) -> u32 {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let tag = hmac::sign(&key, &counter.to_be_bytes());
+    u32::from_be_bytes(tag.as_ref()[..4].try_into().expect("4 bytes"))
+}
+
+/// Index of the current one-minute window since `start`.
+pub fn window(start: Instant) -> u64 {
+    start.elapsed().as_secs() / OTP_PERIOD.as_secs()
+}
+
+/// Seconds until the displayed password changes.
+#[cfg(windows)]
+pub fn seconds_left(start: Instant) -> u64 {
+    OTP_PERIOD.as_secs() - start.elapsed().as_secs() % OTP_PERIOD.as_secs()
+}
+
+/// Two groups of four hex digits, e.g. `A1B2 C3D4`.
+pub fn show(value: u32) -> String {
+    let hex = format!("{value:08X}");
+    hex.as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).expect("hex"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parses what the user typed; spaces and dashes are ignored. Exactly 8 hex digits.
+pub fn parse(text: &str) -> Result<u32> {
+    let digits: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    ensure!(digits.len() == 8, "Enter all 8 hex digits");
+    u32::from_str_radix(&digits, 16).context("Use only 0-9 and A-F")
+}
+
+/// True if `given` is the current password, or the previous one (clock boundary grace).
+pub fn check(secret: &Secret, start: Instant, given: u32) -> bool {
+    let now = window(start);
+    let mut ok = given.to_be_bytes().ct_eq(&otp(secret, now).to_be_bytes());
+    if now > 0 {
+        ok |= given
+            .to_be_bytes()
+            .ct_eq(&otp(secret, now - 1).to_be_bytes());
+    }
+    bool::from(ok)
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -259,11 +303,33 @@ mod tests {
     }
 
     #[test]
-    fn operands_are_six_digits() -> Result<()> {
-        for _ in 0..2000 {
-            let (a, b) = operands()?;
-            assert!((100_000..=999_999).contains(&a) && (100_000..=999_999).contains(&b));
-        }
+    fn otp_is_deterministic_rotates_and_parses() -> Result<()> {
+        let secret = new_secret()?;
+        assert_eq!(otp(&secret, 7), otp(&secret, 7));
+        assert_ne!(otp(&secret, 7), otp(&secret, 8));
+        assert_ne!(otp(&secret, 7), otp(&new_secret()?, 7));
+        let shown = show(0x00A1_B2C3);
+        assert_eq!(shown, "00A1 B2C3");
+        assert_eq!(parse(&shown.to_lowercase())?, 0x00A1_B2C3);
+        assert_eq!(parse("00a1-b2c3")?, 0x00A1_B2C3);
+        assert!(parse("00A1 B2").is_err() && parse("ZZZZ ZZZZ").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn check_accepts_current_and_previous_window_only() -> Result<()> {
+        let secret = new_secret()?;
+        let start = Instant::now();
+        assert!(check(&secret, start, otp(&secret, 0)));
+        assert!(!check(&secret, start, otp(&secret, 0) ^ 1));
+        let later = start.checked_sub(Duration::from_secs(61)).unwrap();
+        assert!(check(&secret, later, otp(&secret, 1)) && check(&secret, later, otp(&secret, 0)));
+        let much_later = start.checked_sub(Duration::from_secs(185)).unwrap();
+        assert!(
+            check(&secret, much_later, otp(&secret, 3))
+                && check(&secret, much_later, otp(&secret, 2))
+        );
+        assert!(!check(&secret, much_later, otp(&secret, 1)));
         Ok(())
     }
 

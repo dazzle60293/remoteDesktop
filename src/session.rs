@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use crate::protocol::{self, Decoder, Encoder, Input, Monitor, Patch};
 use crate::tls::{self, Invitation};
 use anyhow::{Context, Result, bail, ensure};
-use subtle::ConstantTimeEq;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -18,21 +17,25 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_PERIOD: Duration = Duration::from_millis(40);
 const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(120);
 const ACCEPT: u8 = 1;
-const DENIED: u8 = 0;
+const PASS_OK: u8 = 1;
+const PASS_BAD: u8 = 0;
+const PASS_LOCKED: u8 = 2;
+const ATTEMPTS: u8 = 3;
 
 pub enum Notice {
+    /// Operator only: the window derives the rotating password from `secret` and `start`.
     Listening {
         address: SocketAddr,
         fingerprint: String,
+        secret: tls::Secret,
+        start: Instant,
     },
-    /// Operator only: tell these two numbers to the sharing user.
-    Challenge {
-        a: u32,
-        b: u32,
-    },
-    /// Sharing PC only: compare the fingerprint, then type a * b.
-    NeedProduct {
+    /// Operator only: a sharing PC connected and is entering the password.
+    Challenge,
+    /// Sharing PC only: compare the fingerprint, then type the operator's password.
+    NeedPassword {
         fingerprint: String,
+        left: u8,
     },
     Peer(SocketAddr),
     RequestControl,
@@ -46,7 +49,7 @@ pub enum Notice {
 
 pub enum Action {
     Approve,
-    Product(u64),
+    Password(u32),
     Input(Vec<Input>),
     Text(String),
 }
@@ -258,10 +261,14 @@ impl Worker {
         let listener = TcpListener::bind(address).context("Cannot listen on this TCP port")?;
         listener.set_nonblocking(true)?;
         let invite = Invitation::new()?;
-        let expires = Instant::now() + tls::INVITATION_TTL;
+        let secret = tls::new_secret()?;
+        let start = Instant::now();
+        let expires = start + tls::INVITATION_TTL;
         self.notify(Notice::Listening {
             address: listener.local_addr()?,
             fingerprint: invite.fingerprint(),
+            secret,
+            start,
         })?;
         let tcp = loop {
             self.cancel.check()?;
@@ -282,20 +289,26 @@ impl Worker {
         tcp.set_nonblocking(false)?;
         self.prepare(&tcp)?;
         let mut stream = invite.accept(tcp)?;
-        let (a, b) = tls::operands()?;
-        self.notify(Notice::Challenge { a, b })?;
+        self.notify(Notice::Challenge)?;
         timeout(&stream.sock, CHALLENGE_TIMEOUT)?;
-        let mut given = [0u8; 8];
-        stream
-            .read_exact(&mut given)
-            .context("Sharing PC did not send the product")?;
-        let expected = (u64::from(a) * u64::from(b)).to_be_bytes();
-        if !bool::from(expected.ct_eq(&given)) {
-            // One attempt only: the listener is already closed.
-            if stream.write_all(&[DENIED]).is_ok() {
+        for attempt in 1..=ATTEMPTS {
+            let mut given = [0u8; 4];
+            stream
+                .read_exact(&mut given)
+                .context("Sharing PC did not send the password")?;
+            if tls::check(&secret, start, u32::from_be_bytes(given)) {
+                stream.write_all(&[PASS_OK])?;
+                stream.flush()?;
+                break;
+            }
+            let last = attempt == ATTEMPTS;
+            if stream
+                .write_all(&[if last { PASS_LOCKED } else { PASS_BAD }])
+                .is_ok()
+            {
                 stream.flush().ok();
             }
-            bail!("Wrong product. Create a new invitation.");
+            ensure!(!last, "Too many wrong passwords. Create a new invitation.");
         }
         self.approve(Notice::RequestControl)?;
         timeout(&stream.sock, DECISION_TIMEOUT + CONNECT_TIMEOUT)?;
@@ -322,17 +335,34 @@ impl Worker {
     fn share(&self, tcp: TcpStream, mut desktop: impl Desktop) -> Result<()> {
         self.prepare(&tcp)?;
         let (mut stream, fingerprint) = tls::connect(tcp)?;
-        self.notify(Notice::NeedProduct { fingerprint })?;
-        let Action::Product(product) = self
-            .actions
-            .recv_timeout(CHALLENGE_TIMEOUT)
-            .context("Product entry ended or timed out")?
-        else {
-            bail!("Expected the product")
-        };
-        self.cancel.check()?;
-        stream.write_all(&product.to_be_bytes())?;
-        stream.flush()?;
+        let mut left = ATTEMPTS;
+        loop {
+            self.notify(Notice::NeedPassword {
+                fingerprint: fingerprint.clone(),
+                left,
+            })?;
+            let Action::Password(password) = self
+                .actions
+                .recv_timeout(CHALLENGE_TIMEOUT)
+                .context("Password entry ended or timed out")?
+            else {
+                bail!("Expected the password")
+            };
+            self.cancel.check()?;
+            stream.write_all(&password.to_be_bytes())?;
+            stream.flush()?;
+            timeout(&stream.sock, IO_TIMEOUT)?;
+            let mut status = [0];
+            stream
+                .read_exact(&mut status)
+                .context("Operator closed the connection")?;
+            match status[0] {
+                PASS_OK => break,
+                PASS_BAD => left -= 1,
+                PASS_LOCKED => bail!("Too many wrong passwords. Ask for a new invitation."),
+                _ => bail!("Unexpected operator reply"),
+            }
+        }
         timeout(&stream.sock, DECISION_TIMEOUT + CONNECT_TIMEOUT)?;
         let mut response = [0u8];
         stream
@@ -399,7 +429,7 @@ impl Worker {
         let mut text = String::new();
         while let Ok(action) = self.actions.try_recv() {
             match action {
-                Action::Approve | Action::Product(_) => bail!("Unexpected action"),
+                Action::Approve | Action::Password(_) => bail!("Unexpected action"),
                 Action::Input(batch) => {
                     for e in batch {
                         if matches!(
@@ -480,6 +510,8 @@ mod tests {
         let Notice::Listening {
             address,
             fingerprint,
+            secret,
+            start,
         } = next(&operator)?
         else {
             bail!("Missing invitation")
@@ -495,15 +527,16 @@ mod tests {
         };
         assert_eq!(operator_address, address);
         assert!(matches!(next(&operator)?, Notice::Peer(_)));
-        let Notice::Challenge { a, b } = next(&operator)? else {
-            bail!("No challenge")
+        assert!(matches!(next(&operator)?, Notice::Challenge));
+        let Notice::NeedPassword {
+            fingerprint: seen,
+            left,
+        } = next(&user)?
+        else {
+            bail!("No password request")
         };
-        assert!((100_000..=999_999).contains(&a) && (100_000..=999_999).contains(&b));
-        let Notice::NeedProduct { fingerprint: seen } = next(&user)? else {
-            bail!("No product request")
-        };
-        assert_eq!(seen, fingerprint);
-        user.send(Action::Product(u64::from(a) * u64::from(b)))?;
+        assert_eq!((seen, left), (fingerprint, 3));
+        user.send(Action::Password(tls::otp(&secret, tls::window(start))))?;
         match next(&operator)? {
             Notice::RequestControl => {}
             Notice::Ended(message) => bail!("Operator authentication failed: {message}"),
@@ -519,11 +552,15 @@ mod tests {
         Ok((operator, user))
     }
 
-    #[test]
-    fn wrong_product_is_denied_with_one_attempt_and_never_captures() -> Result<()> {
-        let client = FakeDesktop::default();
+    fn connect_only(client: &FakeDesktop) -> Result<(Session, Session, tls::Secret, Instant)> {
         let operator = Session::listen(egui::Context::default(), "127.0.0.1:0".parse()?)?;
-        let Notice::Listening { address, .. } = next(&operator)? else {
+        let Notice::Listening {
+            address,
+            secret,
+            start,
+            ..
+        } = next(&operator)?
+        else {
             bail!("Missing invitation")
         };
         let user = Session::share(
@@ -534,19 +571,45 @@ mod tests {
         )?;
         assert!(matches!(next(&user)?, Notice::Peer(_)));
         assert!(matches!(next(&operator)?, Notice::Peer(_)));
-        let Notice::Challenge { a, b } = next(&operator)? else {
-            bail!("No challenge")
-        };
-        assert!(matches!(next(&user)?, Notice::NeedProduct { .. }));
-        user.send(Action::Product(u64::from(a) * u64::from(b) + 1))?;
+        assert!(matches!(next(&operator)?, Notice::Challenge));
+        assert!(matches!(next(&user)?, Notice::NeedPassword { left: 3, .. }));
+        Ok((operator, user, secret, start))
+    }
+
+    #[test]
+    fn three_wrong_passwords_lock_the_invitation_and_never_capture() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, secret, start) = connect_only(&client)?;
+        let good = tls::otp(&secret, tls::window(start));
+        for expected_left in [2, 1] {
+            user.send(Action::Password(good ^ 1))?;
+            let Notice::NeedPassword { left, .. } = next(&user)? else {
+                bail!("No retry prompt")
+            };
+            assert_eq!(left, expected_left);
+        }
+        user.send(Action::Password(good ^ 1))?;
         let Notice::Ended(reason) = next(&operator)? else {
-            bail!("Operator continued after a wrong product")
+            bail!("Operator continued after three wrong passwords")
         };
-        assert!(reason.contains("Wrong product"));
+        assert!(reason.contains("Too many wrong passwords"));
         let Notice::Ended(reason) = next(&user)? else {
-            bail!("Sharing PC continued after denial")
+            bail!("Sharing PC continued after lockout")
         };
-        assert!(reason.contains("Access denied"));
+        assert!(reason.contains("Too many wrong passwords"));
+        assert_eq!(client.captures.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_typo_then_the_right_password_reaches_approval() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, secret, start) = connect_only(&client)?;
+        let good = tls::otp(&secret, tls::window(start));
+        user.send(Action::Password(good ^ 1))?;
+        assert!(matches!(next(&user)?, Notice::NeedPassword { left: 2, .. }));
+        user.send(Action::Password(good))?;
+        assert!(matches!(next(&operator)?, Notice::RequestControl));
         assert_eq!(client.captures.load(Ordering::SeqCst), 0);
         Ok(())
     }

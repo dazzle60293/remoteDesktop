@@ -64,14 +64,12 @@ enum Screen {
         fingerprint: String,
         expires: Instant,
     },
-    /// Operator: read these numbers to the sharing user.
-    Challenge {
-        a: u32,
-        b: u32,
-    },
-    /// Sharing PC: compare the fingerprint, then type a * b.
-    Product {
+    /// Operator: a sharing PC connected; keep showing the rotating password.
+    Challenge,
+    /// Sharing PC: compare the fingerprint, then type the operator's password.
+    Password {
         fingerprint: String,
+        left: u8,
     },
     ApproveControl,
     ApproveShare(usize),
@@ -91,6 +89,7 @@ struct App {
     server: String,
     port: String,
     product: String,
+    otp: Option<(tls::Secret, Instant)>,
     session: Option<Session>,
     stop_key: Option<hotkey::Hotkey>,
     peer: String,
@@ -111,15 +110,10 @@ fn button(ui: &mut Ui, label: &str, fill: Color32) -> bool {
 
 fn window(ctx: &Context, screen: &Screen) {
     let share = matches!(screen, Screen::Sharing);
-    let level = if share {
-        WindowLevel::AlwaysOnTop
-    } else {
-        WindowLevel::Normal
-    };
-    ctx.send_viewport_cmd(Cmd::WindowLevel(level));
+    ctx.send_viewport_cmd(Cmd::WindowLevel(WindowLevel::Normal));
     ctx.send_viewport_cmd(Cmd::EnableButtons {
         close: true,
-        minimized: !share,
+        minimized: true,
         maximize: !share,
     });
     ctx.send_viewport_cmd(Cmd::Fullscreen(false));
@@ -147,6 +141,7 @@ impl App {
             server: String::new(),
             port: "45880".into(),
             product: String::new(),
+            otp: None,
             session: None,
             stop_key: None,
             peer: String::new(),
@@ -163,6 +158,7 @@ impl App {
         self.screen = Screen::Home;
         self.peer.clear();
         self.product.clear();
+        self.otp = None;
         self.draft.clear();
         self.received.clear();
         self.text_open = false;
@@ -186,7 +182,10 @@ impl App {
                 Notice::Listening {
                     address,
                     fingerprint,
+                    secret,
+                    start,
                 } => {
+                    self.otp = Some((secret, start));
                     self.screen = Screen::Invite {
                         address,
                         fingerprint,
@@ -197,9 +196,10 @@ impl App {
                     self.peer = peer.to_string();
                     self.screen = Screen::Wait("Checking the invitation…");
                 }
-                Notice::Challenge { a, b } => self.screen = Screen::Challenge { a, b },
-                Notice::NeedProduct { fingerprint } => {
-                    self.screen = Screen::Product { fingerprint }
+                Notice::Challenge => self.screen = Screen::Challenge,
+                Notice::NeedPassword { fingerprint, left } => {
+                    self.product.clear();
+                    self.screen = Screen::Password { fingerprint, left }
                 }
                 Notice::RequestControl => self.screen = Screen::ApproveControl,
                 Notice::RequestShare(monitors) => {
@@ -265,7 +265,7 @@ impl App {
         ui.add_space(4.);
         if self.role == Role::Share {
             ui.heading("Connect to an operator");
-            ui.label("The operator can see your displays only after you approve. You will type a product the operator reads to you; no long code is needed.");
+            ui.label("The operator can see your displays only after you approve. You will type an 8-digit password shown on the operator PC.");
             let width = (ui.available_width() - 129.).max(200.);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -299,6 +299,21 @@ impl App {
         Ok(())
     }
 
+    fn show_password(&self, ui: &mut Ui) {
+        let Some((secret, start)) = &self.otp else {
+            return;
+        };
+        ui.add_space(4.);
+        ui.label("One-time password, 4 bytes:");
+        let code = tls::show(tls::otp(secret, tls::window(*start)));
+        ui.label(RichText::new(code).monospace().size(30.));
+        ui.weak(format!(
+            "Changes in {} s. Read it only to the sharing user, by voice. Three wrong tries end this invitation.",
+            tls::seconds_left(*start)
+        ));
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+
     fn setup(&mut self, ui: &mut Ui) -> Result<()> {
         let ctx = ui.ctx().clone();
         match &self.screen {
@@ -327,34 +342,36 @@ impl App {
                 ui.label("Tell the person you trust your reachable IPv4 address or host name and port. Then read them this certificate fingerprint:");
                 ui.add_space(4.);
                 ui.monospace(fingerprint);
-                ui.weak("They must see the same fingerprint before typing anything. Only the first connection attempt can use this invitation, and it gets one try at the product.");
+                ui.weak("They must see the same fingerprint before typing anything. Only the first connection attempt can use this invitation.");
+                self.show_password(ui);
                 ctx.request_repaint_after(Duration::from_secs(1));
             }
-            Screen::Challenge { a, b } => {
-                ui.heading("Read these two numbers to the sharing user");
-                ui.add_space(4.);
-                ui.label(RichText::new(format!("{a}  ×  {b}")).monospace().size(30.));
-                ui.label("They must type the product. Only the real sharing user, whom you reach by voice, should be told. Any wrong answer ends this invitation.");
+            Screen::Challenge => {
+                ui.heading("Read the password to the sharing user");
+                self.show_password(ui);
                 ui.monospace(&self.peer);
             }
-            Screen::Product { fingerprint } => {
+            Screen::Password { fingerprint, left } => {
                 ui.heading("Verify the operator");
                 ui.label("The operator's screen must show exactly this fingerprint:");
                 ui.monospace(fingerprint);
                 ui.add_space(6.);
-                ui.label("Ask the operator for the two numbers, multiply them, and type the product. You have one try.");
+                ui.label(format!(
+                    "Type the 8-digit password the operator reads to you. It changes every minute. Tries left: {left}."
+                ));
                 ui.add(
                     TextEdit::singleline(&mut self.product)
                         .margin(egui::Margin::symmetric(8, 7))
                         .desired_width(f32::INFINITY)
-                        .hint_text("Product of the two numbers")
+                        .hint_text("A1B2 C3D4")
                         .char_limit(16),
                 );
-                let digits = self.product.trim();
-                let valid = !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit());
-                if ui.add_enabled(valid, Button::new("Send product")).clicked() {
-                    let value = digits.parse::<u64>().context("The product is too large")?;
-                    self.session()?.send(Action::Product(value))?;
+                let parsed = tls::parse(&self.product);
+                if ui
+                    .add_enabled(parsed.is_ok(), Button::new("Send password"))
+                    .clicked()
+                {
+                    self.session()?.send(Action::Password(parsed?))?;
                     self.product.clear();
                     self.screen = Screen::Wait("Waiting for the operator…");
                 }
@@ -513,11 +530,6 @@ impl App {
         if self.session.is_some() {
             self.poll(ctx)?;
             ctx.request_repaint_after(Duration::from_millis(250));
-        }
-        if matches!(self.screen, Screen::Sharing)
-            && ctx.input(|i| i.viewport().minimized == Some(true))
-        {
-            bail!("Sharing stopped because the sharing window was minimized.");
         }
         if matches!(self.screen, Screen::Sharing | Screen::Viewing(_)) {
             return self.active(ctx);

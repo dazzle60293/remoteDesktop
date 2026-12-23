@@ -10,14 +10,14 @@
 2. Tell the client user the operator's reachable IPv4 address or DNS name and port. No long code is typed.
 3. On the client, choose **Share this PC**, enter the address and port, and click **Connect**.
 4. The client window shows the fingerprint it received. **Both users compare it aloud; they must match exactly.** Stop if they differ.
-5. The operator window now shows two random six-digit numbers, `A × B`. The operator reads them to the client user by voice.
-6. The client user multiplies them and types the product. There is one attempt. A wrong product ends the invitation.
+5. The operator window shows a one-time password: 4 bytes, eight hex digits like `A1B2 C3D4`, that changes every minute. The operator reads it to the client user by voice.
+6. The client user types it. A typo is allowed; three wrong tries end the invitation.
 7. The operator checks the client address and selects **Accept connection**.
 8. The client closes private windows and selects **Share all displays and allow control**.
 
 Each invitation uses a new TLS 1.3 certificate. The fingerprint comparison authenticates the operator and stops a man in the middle.
-The product authenticates the client: an attacker who cannot hear the operator cannot compute it. It is about 38 bits, which is why only one try is allowed.
-A connection attempt consumes the invitation. Unused invitations expire after five minutes. The operator has 120 seconds to relay the numbers.
+The password authenticates the client: an attacker who cannot see the operator's screen cannot guess it. It has 32 bits, rotates every minute (the previous minute's value is also accepted at the boundary) and allows three tries per invitation.
+A connection attempt consumes the invitation. Unused invitations expire after five minutes. The client has 120 seconds to enter the password.
 Each person has one minute to approve. If either declines or the connection fails, start again with a new invitation.
 
 The operator listens on all IPv4 interfaces for one connection. Use a permitted LAN or VPN route to the listening port.
