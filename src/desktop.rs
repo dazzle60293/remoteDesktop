@@ -513,4 +513,35 @@ mod tests {
         bgrx_to_rgb(&source, &mut out);
         assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
+
+    /// Run with `--ignored --nocapture`. Captures the live screen into memory and prints timings.
+    #[test]
+    #[ignore = "benchmark of the live screen"]
+    fn bench_capture_and_encode() -> Result<()> {
+        use crate::protocol::Encoder;
+        use std::time::Instant;
+        let monitors = monitors()?;
+        for m in &monitors {
+            println!("monitor {}x{} at ({},{})", m.width, m.height, m.x, m.y);
+            capture(m)?;
+            let start = Instant::now();
+            for _ in 0..20 {
+                capture(m)?;
+            }
+            println!("  capture: {:.1} ms/frame", start.elapsed().as_secs_f64() * 50.0);
+        }
+        let mut encoder = Encoder::new(&monitors);
+        for label in ["first (full) frame", "second (unchanged) frame"] {
+            let mut sink = Vec::new();
+            let start = Instant::now();
+            encoder.frame(&mut sink, &monitors, capture)?;
+            println!(
+                "{label}: {:.1} ms total, {} KB, {}",
+                start.elapsed().as_secs_f64() * 1000.0,
+                sink.len() / 1024,
+                encoder.stats.report().unwrap_or_default()
+            );
+        }
+        Ok(())
+    }
 }
