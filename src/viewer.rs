@@ -61,6 +61,7 @@ pub struct Viewer {
     zoom: Zoom,
     controls: Controls,
     locked: bool,
+    lost: bool,
 }
 
 impl Viewer {
@@ -79,10 +80,17 @@ impl Viewer {
             zoom: Zoom::fit(),
             controls: Controls::default(),
             locked: false,
+            lost: false,
         }
     }
 
     /// The sharing PC locked or unlocked; while locked the picture is the last one received.
+    /// The link dropped; the picture is the last one received until the sharing PC returns.
+    #[cfg(windows)]
+    pub fn set_lost(&mut self, lost: bool) {
+        self.lost = lost;
+    }
+
     #[cfg(windows)]
     pub fn set_locked(&mut self, locked: bool) {
         self.locked = locked;
@@ -137,16 +145,25 @@ impl Viewer {
         };
         self.controls
             .canvas(ctx, screens, &mut self.zoom, &mut events);
-        if self.locked {
+        if self.locked || self.lost {
+            let (title, body) = if self.lost {
+                (
+                    "Connection lost",
+                    "Waiting for the sharing PC to reconnect (up to 24 hours). No new password is needed.",
+                )
+            } else {
+                (
+                    "Remote PC is locked",
+                    "Waiting for someone to sign in there. The session resumes by itself.",
+                )
+            };
             egui::Area::new(egui::Id::new("remote-locked"))
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.heading("Remote PC is locked");
-                        ui.label(
-                            "Waiting for someone to sign in there. The session resumes by itself.",
-                        );
+                        ui.heading(title);
+                        ui.label(body);
                     });
                 });
         }

@@ -22,7 +22,7 @@ const SERVER_NAME: &str = "remote-desk.invalid";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bump whenever the bytes on the wire change, so mixed builds fail at the handshake
 /// instead of mis-reading each other's frames ("Invalid tile order").
-const PROTOCOL: &[u8] = b"remote-desk/6";
+const PROTOCOL: &[u8] = b"remote-desk/7";
 const MISMATCH: &str =
     "TLS handshake failed. Both PCs must run the same RemoteDesk version (this one is";
 const VERSION_MISMATCH: u8 = 2;
@@ -87,6 +87,23 @@ pub fn random_u64() -> Result<u64> {
         .fill(&mut bytes)
         .map_err(|_| anyhow::anyhow!("Could not generate a transfer id"))?;
     Ok(u64::from_le_bytes(bytes))
+}
+
+/// Proof of an approved session, kept in memory by both ends so a dropped link can resume
+/// without a new password. It only ever travels inside the authenticated TLS channel.
+pub type Token = [u8; 16];
+
+pub fn new_token() -> Result<Token> {
+    let mut token = [0; 16];
+    SystemRandom::new()
+        .fill(&mut token)
+        .map_err(|_| anyhow::anyhow!("Could not generate a resume token"))?;
+    Ok(token)
+}
+
+/// Constant-time comparison.
+pub fn same_token(a: &Token, b: &Token) -> bool {
+    a.ct_eq(b).into()
 }
 
 pub fn new_secret() -> Result<Secret> {

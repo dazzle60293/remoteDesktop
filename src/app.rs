@@ -94,6 +94,7 @@ struct App {
     text_open: bool,
     draft: String,
     received: String,
+    lost: bool,
 }
 
 const DEFAULT_PORT: u16 = 45880;
@@ -144,6 +145,7 @@ impl App {
             sync_clip: true,
             clip_seen: 0,
             clip_status: String::new(),
+            lost: false,
             saved_folder: None,
             otp: None,
             session: None,
@@ -230,6 +232,7 @@ impl App {
                     self.fingerprint = fingerprint;
                     // Only text copied after connecting is ever sent.
                     self.clip_seen = winclip::sequence();
+                    self.lost = false;
                     self.screen = Screen::Sharing;
                     window(ctx, &self.screen);
                 }
@@ -241,8 +244,15 @@ impl App {
                         "Your graphics driver limits display textures to {max} pixels per side"
                     );
                     self.clip_seen = winclip::sequence();
+                    self.lost = false;
                     self.screen = Screen::Viewing(Viewer::new(monitors));
                     window(ctx, &self.screen);
+                }
+                Notice::Lost(lost) => {
+                    self.lost = lost;
+                    if let Screen::Viewing(viewer) = &mut self.screen {
+                        viewer.set_lost(lost);
+                    }
                 }
                 Notice::Locked(locked) => {
                     let Screen::Viewing(viewer) = &mut self.screen else {
@@ -510,6 +520,12 @@ impl App {
                 }
                 ui.monospace(&self.peer);
                 ui.weak(format!("v{}", tls::APP_VERSION));
+                if self.lost {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 150, 0),
+                        RichText::new("CONNECTION LOST, reconnecting").strong(),
+                    );
+                }
                 let text = if self.text_open {
                     "Back"
                 } else if self.received.is_empty() {

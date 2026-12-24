@@ -43,7 +43,15 @@ The client needs outbound TCP access. Both PCs need a working OpenGL graphics dr
 Selecting a monitor changes the operator's view only. The client continues to share all monitors. Operating-system shortcuts may stay local.
 The client shares ordinary applications. Elevated applications, the sign-in screen and secure desktop prompts require local interaction.
 
-**Locking the sharing PC does not end the session.** While Windows shows the lock or sign-in screen the sharing PC pauses: it stops capturing, drops the operator's input and keeps the connection open, and the operator sees a "Remote PC is locked" banner over the last picture. Sign in again and the session resumes by itself with a full redraw, with no new password. A lock that lasts more than 30 minutes ends the session. The operator cannot unlock the PC remotely (that needs a SYSTEM service; not built).
+**Locking the sharing PC does not end the session.** While Windows shows the lock or sign-in screen the sharing PC pauses: it stops capturing, drops the operator's input and keeps the connection open, and the operator sees a "Remote PC is locked" banner over the last picture. Sign in again and the session resumes by itself with a full redraw, with no new password. A lock that lasts more than 24 hours ends the session. The operator cannot unlock the PC remotely (that needs a SYSTEM service; not built).
+
+**A dropped connection resumes by itself.** Sleep, a Wi-Fi roam, a router blip or any stall longer than 15 seconds breaks the link. The operator keeps listening and shows "Connection lost"; the sharing PC retries (250 ms, doubling to 30 s) for up to 24 hours. No password is typed again, because the operator gave the sharing PC a random 128-bit resume token inside the encrypted channel when access was granted. The token lives only in memory on both PCs. The sharing PC sends it only after checking that the operator's certificate fingerprint is the one it saw the first time, so a different server on the same address never receives it. The operator accepts it only on the same TLS identity, compares it in constant time, and refuses a different display layout.
+
+How an ending is classified:
+- **Link broke** (timeout, reset, unexpected close): both sides wait and resume.
+- **The sharing PC ends on purpose** because of a logic condition (display layout changed, lock over 24 hours): it says goodbye first, and the operator ends at once with "The sharing PC ended the session".
+- **The operator closes its window or disconnects:** the sharing PC retries; after 4 "connection refused" answers in a row (about 2 seconds) it concludes the operator is gone and ends.
+- **Known gap:** if the sharing PC is stopped with the hotkey or **Stop sharing**, the socket is cut at once without a goodbye, so the operator shows "Connection lost" and waits (up to 24 hours) until you press **Disconnect**.
 A desktop switch, lock, display layout change or connection loss ends sharing. Review the new layout before reconnecting.
 
 ## Scope of this build

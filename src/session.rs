@@ -22,7 +22,18 @@ const MIN_PERIOD: Duration = Duration::from_millis(16);
 /// While the sharing PC is locked there is nothing to capture; poll gently.
 const LOCKED_PERIOD: Duration = Duration::from_millis(250);
 /// A lock that lasts longer than this ends the session.
-const LOCK_LIMIT: Duration = Duration::from_secs(30 * 60);
+const LOCK_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// After the link drops, both ends keep trying to resume for this long.
+const RESUME_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+const RESUME_FIRST: Duration = Duration::from_millis(250);
+const RESUME_MAX: Duration = Duration::from_secs(30);
+/// Consecutive "connection refused" answers that mean the operator is gone, not unreachable.
+const REFUSALS: u8 = 4;
+/// First byte after the handshake: a fresh session (password follows) or a resume (token follows).
+const KIND_PASSWORD: u8 = 0;
+const KIND_RESUME: u8 = 1;
+/// Value of the per-reply lock byte: the sharing PC ended the session on purpose.
+const FLAG_BYE: u8 = 2;
 const ACCEPT: u8 = 1;
 const PASS_OK: u8 = 1;
 const PASS_BAD: u8 = 0;
@@ -51,6 +62,8 @@ pub enum Notice {
     Viewing(Vec<Monitor>),
     /// Operator only: the sharing PC locked (true) or was unlocked (false).
     Locked(bool),
+    /// The link dropped and is being re-established (true), or is back (false).
+    Lost(bool),
     Image(Patch),
     Text(String),
     /// The peer copied text and clipboard sync is on.
@@ -152,19 +165,23 @@ impl Session {
         desktop: impl Desktop + Send + 'static,
     ) -> Result<Self> {
         Self::spawn(ctx, root, move |worker| {
-            let addresses = (host.as_str(), port)
-                .to_socket_addrs()
-                .context("Cannot resolve server address")?;
-            let mut last = None;
-            for address in addresses.filter(SocketAddr::is_ipv4) {
-                worker.cancel.check()?;
-                match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-                    Ok(tcp) => return worker.share(tcp, password, desktop),
-                    Err(error) => last = Some(error),
+            let connect = || -> Result<TcpStream> {
+                let addresses = (host.as_str(), port)
+                    .to_socket_addrs()
+                    .context("Cannot resolve server address")?;
+                let mut last = None;
+                for address in addresses.filter(SocketAddr::is_ipv4) {
+                    worker.cancel.check()?;
+                    match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+                        Ok(tcp) => return Ok(tcp),
+                        Err(error) => last = Some(error),
+                    }
                 }
-            }
-            Err(last.context("No IPv4 address for server")?)
-                .context("Cannot reach server. Check address, port, routing and firewall rules")
+                Err(last.context("No IPv4 address for server")?)
+                    .context("Cannot reach server. Check address, port, routing and firewall rules")
+            };
+            let tcp = connect()?;
+            worker.share(tcp, &connect, password, desktop)
         })
     }
 
@@ -282,6 +299,16 @@ fn perf_log(line: &str) {
     }
 }
 
+/// Best effort: an empty reply flagged "session over", so the operator stops waiting for us.
+fn say_goodbye(stream: &mut impl Write) {
+    let mut bye = Vec::new();
+    if protocol::write_text(&mut bye, "").is_ok() && clip::write_clip(&mut bye, None).is_ok() {
+        bye.push(FLAG_BYE);
+        stream.write_all(&bye).ok();
+        stream.flush().ok();
+    }
+}
+
 #[derive(Debug)]
 struct WrongPassword(SocketAddr);
 
@@ -292,6 +319,48 @@ impl std::fmt::Display for WrongPassword {
 }
 
 impl std::error::Error for WrongPassword {}
+
+/// A failure that resuming cannot fix.
+#[derive(Debug)]
+struct Final(&'static str);
+
+impl std::fmt::Display for Final {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Final {}
+
+fn is_final(error: &anyhow::Error) -> bool {
+    error.chain().any(|c| {
+        c.downcast_ref::<Final>().is_some() || c.downcast_ref::<tls::VersionMismatch>().is_some()
+    })
+}
+
+/// The link broke (timeout, reset, close) as opposed to either side deciding to stop.
+fn dropped(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    chain_has(error, |k| {
+        matches!(
+            k,
+            TimedOut
+                | WouldBlock
+                | ConnectionReset
+                | ConnectionAborted
+                | BrokenPipe
+                | UnexpectedEof
+                | NotConnected
+        )
+    })
+}
+
+fn chain_has(error: &anyhow::Error, test: impl Fn(std::io::ErrorKind) -> bool) -> bool {
+    error
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|e| test(e.kind()))
+}
 
 /// `YYYY-MM-DDTHH:MM:SSZ` from Unix seconds (proleptic Gregorian, UTC).
 fn utc(seconds: u64) -> String {
@@ -386,6 +455,16 @@ impl Worker {
         self.prepare(&tcp, false)?;
         let peer = tcp.peer_addr()?;
         let mut stream = invite.accept(tcp)?;
+        let mut kind = [0u8];
+        stream
+            .read_exact(&mut kind)
+            .context("No password received")?;
+        if kind[0] != KIND_PASSWORD {
+            // A resume needs an approved session, and there is none yet.
+            stream.write_all(&[PASS_BAD]).ok();
+            stream.flush().ok();
+            bail!("no session to resume from {peer}");
+        }
         let mut given = [0u8; 2];
         stream
             .read_exact(&mut given)
@@ -467,16 +546,38 @@ impl Worker {
                 }
             }
         };
-        drop(listener);
         self.approve(Notice::RequestControl)?;
         timeout(&stream.sock, DECISION_TIMEOUT + CONNECT_TIMEOUT)?;
+        let token = tls::new_token()?;
         stream.write_all(&[ACCEPT])?;
+        stream.write_all(&token)?;
         stream.flush()?;
         let monitors =
             protocol::read_layout(&mut stream).context("Sharing PC did not grant access")?;
         timeout(&stream.sock, IO_TIMEOUT)?;
-        let mut decoder = Decoder::new(&monitors);
-        self.notify(Notice::Viewing(monitors))?;
+        self.notify(Notice::Viewing(monitors.clone()))?;
+        loop {
+            let error = self.view(&mut stream, &monitors).unwrap_err();
+            if self.cancel.check().is_err() || is_final(&error) || !dropped(&error) {
+                return Err(error);
+            }
+            auth_log(&format!("connection lost: {error:#}"));
+            self.notify(Notice::Lost(true))?;
+            stream = self.await_resume(&listener, &invite, &token, &monitors)?;
+            auth_log("connection resumed");
+            self.notify(Notice::Lost(false))?;
+            // The lock banner is re-derived from the next reply.
+            self.notify(Notice::Locked(false))?;
+        }
+    }
+
+    /// The operator's frame loop. Only returns with an error.
+    fn view(
+        &self,
+        stream: &mut StreamOwned<ServerConnection, TcpStream>,
+        monitors: &[Monitor],
+    ) -> Result<()> {
+        let mut decoder = Decoder::new(monitors);
         let mut was_locked = false;
         loop {
             self.cancel.check()?;
@@ -487,25 +588,100 @@ impl Worker {
             clip::write_clip(&mut request, clip.as_ref())?;
             stream.write_all(&request)?;
             stream.flush()?;
-            self.receive_text(&mut stream)?;
-            self.receive_clip(&mut stream)?;
+            self.receive_text(stream)?;
+            self.receive_clip(stream)?;
             let mut flag = [0u8];
             stream.read_exact(&mut flag)?;
-            ensure!(flag[0] <= 1, "Invalid lock state");
+            ensure!(flag[0] <= FLAG_BYE, "Invalid lock state");
+            if flag[0] == FLAG_BYE {
+                return Err(Final("The sharing PC ended the session").into());
+            }
             let locked = flag[0] == 1;
             if locked != was_locked {
                 was_locked = locked;
                 self.notify(Notice::Locked(locked))?;
             }
             if !locked {
-                decoder.frame(&mut stream, |patch| self.notify(Notice::Image(patch)))?;
+                decoder.frame(stream, |patch| self.notify(Notice::Image(patch)))?;
             }
         }
     }
 
-    fn share(&self, tcp: TcpStream, password: u16, mut desktop: impl Desktop) -> Result<()> {
+    /// Wait for the sharing PC to come back with the session's token.
+    fn await_resume(
+        &self,
+        listener: &TcpListener,
+        invite: &Invitation,
+        token: &tls::Token,
+        monitors: &[Monitor],
+    ) -> Result<StreamOwned<ServerConnection, TcpStream>> {
+        let deadline = Instant::now() + RESUME_WINDOW;
+        loop {
+            let tcp = loop {
+                self.cancel.check()?;
+                ensure!(
+                    Instant::now() < deadline,
+                    "The sharing PC did not come back within 24 hours"
+                );
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(35))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            match self.resume_one(tcp, invite, token, monitors) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    self.cancel.check()?;
+                    auth_log(&format!("resume refused: {e:#}"));
+                }
+            }
+        }
+    }
+
+    fn resume_one(
+        &self,
+        tcp: TcpStream,
+        invite: &Invitation,
+        token: &tls::Token,
+        monitors: &[Monitor],
+    ) -> Result<StreamOwned<ServerConnection, TcpStream>> {
+        tcp.set_nonblocking(false)?;
+        self.prepare(&tcp, false)?;
+        let mut stream = invite.accept(tcp)?;
+        let mut kind = [0u8];
+        stream.read_exact(&mut kind).context("No resume request")?;
+        let mut given = [0u8; 16];
+        let ok = kind[0] == KIND_RESUME && {
+            stream.read_exact(&mut given).context("No resume token")?;
+            tls::same_token(&given, token)
+        };
+        if !ok {
+            stream.write_all(&[PASS_BAD]).ok();
+            stream.flush().ok();
+            bail!("not the session's token");
+        }
+        stream.write_all(&[PASS_OK, ACCEPT])?;
+        stream.flush()?;
+        let layout =
+            protocol::read_layout(&mut stream).context("Sharing PC sent no display layout")?;
+        ensure!(layout == monitors, "Display layout changed");
+        timeout(&stream.sock, IO_TIMEOUT)?;
+        Ok(stream)
+    }
+
+    fn share(
+        &self,
+        tcp: TcpStream,
+        connect: &dyn Fn() -> Result<TcpStream>,
+        password: u16,
+        mut desktop: impl Desktop,
+    ) -> Result<()> {
         self.prepare(&tcp, true)?;
         let (mut stream, fingerprint) = tls::connect(tcp)?;
+        stream.write_all(&[KIND_PASSWORD])?;
         stream.write_all(&password.to_be_bytes())?;
         stream.flush()?;
         timeout(&stream.sock, IO_TIMEOUT)?;
@@ -523,17 +699,112 @@ impl Worker {
             .read_exact(&mut response)
             .context("Operator did not accept")?;
         ensure!(response == [ACCEPT], "Access denied");
+        let mut token = [0u8; 16];
+        stream
+            .read_exact(&mut token)
+            .context("Operator sent no resume token")?;
         let monitors = desktop.layout()?;
         protocol::check_layout(&monitors)?;
-        self.approve(Notice::RequestShare(fingerprint))?;
+        self.approve(Notice::RequestShare(fingerprint.clone()))?;
         timeout(&stream.sock, IO_TIMEOUT)?;
         self.notify(Notice::Sharing)?;
         protocol::write_layout(&mut stream, &monitors)?;
-        let result = self.stream(&mut stream, &mut desktop, &monitors);
-        desktop
-            .release()
-            .context("Failed to release remote input")?;
-        result
+        loop {
+            let error = self
+                .stream(&mut stream, &mut desktop, &monitors)
+                .unwrap_err();
+            if self.cancel.check().is_ok() && !is_final(&error) && dropped(&error) {
+                // Best effort: the link is already down, and locked desktops refuse input.
+                if let Err(e) = desktop.release() {
+                    eprintln!("Could not release remote input: {e:#}");
+                }
+                auth_log(&format!("connection lost: {error:#}"));
+                self.notify(Notice::Lost(true))?;
+                stream = self.resume(connect, &fingerprint, &token, &monitors)?;
+                auth_log("connection resumed");
+                self.notify(Notice::Lost(false))?;
+                continue;
+            }
+            desktop
+                .release()
+                .context("Failed to release remote input")?;
+            return Err(error);
+        }
+    }
+
+    /// Reconnect to the same operator and prove the session with its token. The certificate
+    /// must be the one seen on the first connection, or the token is never sent.
+    fn resume(
+        &self,
+        connect: &dyn Fn() -> Result<TcpStream>,
+        fingerprint: &str,
+        token: &tls::Token,
+        monitors: &[Monitor],
+    ) -> Result<StreamOwned<rustls::ClientConnection, TcpStream>> {
+        let deadline = Instant::now() + RESUME_WINDOW;
+        let mut pause = RESUME_FIRST;
+        let mut refused = 0;
+        loop {
+            self.cancel.check()?;
+            ensure!(
+                Instant::now() < deadline,
+                "Could not reconnect to the operator within 24 hours"
+            );
+            match self.try_resume(connect, fingerprint, token, monitors) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    self.cancel.check()?;
+                    if is_final(&e) {
+                        return Err(e);
+                    }
+                    if chain_has(&e, |k| k == std::io::ErrorKind::ConnectionRefused) {
+                        refused += 1;
+                        ensure!(refused < REFUSALS, "The operator is no longer listening");
+                    } else {
+                        refused = 0;
+                    }
+                }
+            }
+            let until = Instant::now() + pause;
+            while Instant::now() < until {
+                self.cancel.check()?;
+                thread::sleep(Duration::from_millis(50));
+            }
+            pause = (pause * 2).min(RESUME_MAX);
+        }
+    }
+
+    fn try_resume(
+        &self,
+        connect: &dyn Fn() -> Result<TcpStream>,
+        fingerprint: &str,
+        token: &tls::Token,
+        monitors: &[Monitor],
+    ) -> Result<StreamOwned<rustls::ClientConnection, TcpStream>> {
+        let tcp = connect()?;
+        self.prepare(&tcp, false)?;
+        let (mut stream, seen) = tls::connect(tcp)?;
+        ensure!(
+            seen == fingerprint,
+            Final("The operator's certificate changed, so the session was not resumed")
+        );
+        stream.write_all(&[KIND_RESUME])?;
+        stream.write_all(token)?;
+        stream.flush()?;
+        timeout(&stream.sock, IO_TIMEOUT)?;
+        let mut answer = [0u8];
+        stream.read_exact(&mut answer)?;
+        ensure!(
+            answer == [PASS_OK],
+            Final("The operator no longer accepts this session")
+        );
+        stream.read_exact(&mut answer)?;
+        ensure!(
+            answer == [ACCEPT],
+            Final("The operator no longer accepts this session")
+        );
+        protocol::write_layout(&mut stream, monitors)?;
+        Ok(stream)
     }
 
     fn stream(
@@ -550,64 +821,16 @@ impl Worker {
             self.receive_text(stream)?;
             self.receive_clip(stream)?;
             let start = Instant::now();
-            // A lock can strike between any two calls, so a failure while locked means "paused".
-            let mut locked = desktop.locked();
-            if !locked {
-                match desktop.layout() {
-                    Ok(now) => ensure!(
-                        now == monitors,
-                        "Display layout changed. Reconnect to approve the new displays."
-                    ),
-                    Err(e) if !desktop.locked() => return Err(e),
-                    Err(_) => locked = true,
+            // Nothing of the reply is written until it is complete, so a logic error here can
+            // still be answered with a clean goodbye (the operator then does not wait for us).
+            let reply = self.reply(desktop, monitors, &mut encoder, &mut locked_since, &events);
+            let (locked, text, clip, frame) = match reply {
+                Ok(reply) => reply,
+                Err(error) => {
+                    say_goodbye(stream);
+                    return Err(error);
                 }
-            }
-            if !locked {
-                for event in &events {
-                    self.cancel.check()?;
-                    match desktop.input(event, monitors) {
-                        Err(e) if !desktop.locked() => return Err(e),
-                        Err(_) => {
-                            locked = true;
-                            break;
-                        }
-                        Ok(()) => {}
-                    }
-                }
-            }
-            let (events, text, clip) = self.outgoing()?;
-            ensure!(events.is_empty(), "Only the operator can send input");
-            // Encode into memory first so a lock during capture cannot leave half a frame on the wire.
-            let mut frame = Vec::new();
-            if !locked {
-                let sent = encoder.frame(&mut frame, monitors, |m| {
-                    self.cancel.check()?;
-                    desktop.capture(m)
-                });
-                match sent {
-                    Err(e) if !desktop.locked() => return Err(e),
-                    Err(_) => {
-                        frame.clear();
-                        locked = true;
-                    }
-                    Ok(()) => {}
-                }
-            }
-            if locked {
-                let since = *locked_since.get_or_insert_with(|| {
-                    // The picture will have changed by the time the user returns.
-                    encoder.refresh();
-                    Instant::now()
-                });
-                ensure!(
-                    since.elapsed() < LOCK_LIMIT,
-                    "The sharing PC stayed locked too long. Share again after unlocking."
-                );
-            } else if locked_since.take().is_some()
-                && let Err(error) = desktop.release()
-            {
-                eprintln!("Could not release remote input after unlock: {error:#}");
-            }
+            };
             {
                 let mut writer = BufWriter::with_capacity(64 * 1024, &mut *stream);
                 protocol::write_text(&mut writer, &text)?;
@@ -622,6 +845,76 @@ impl Worker {
             let period = if locked { LOCKED_PERIOD } else { MIN_PERIOD };
             thread::sleep(period.saturating_sub(start.elapsed()));
         }
+    }
+
+    /// Apply the operator's input and build this round's reply: (locked, text, clip, frame).
+    fn reply(
+        &self,
+        desktop: &mut impl Desktop,
+        monitors: &[Monitor],
+        encoder: &mut Encoder,
+        locked_since: &mut Option<Instant>,
+        events: &[Input],
+    ) -> Result<(bool, String, Option<Clip>, Vec<u8>)> {
+        // A lock can strike between any two calls, so a failure while locked means "paused".
+        let mut locked = desktop.locked();
+        if !locked {
+            match desktop.layout() {
+                Ok(now) => ensure!(
+                    now == monitors,
+                    "Display layout changed. Reconnect to approve the new displays."
+                ),
+                Err(e) if !desktop.locked() => return Err(e),
+                Err(_) => locked = true,
+            }
+        }
+        if !locked {
+            for event in events {
+                self.cancel.check()?;
+                match desktop.input(event, monitors) {
+                    Err(e) if !desktop.locked() => return Err(e),
+                    Err(_) => {
+                        locked = true;
+                        break;
+                    }
+                    Ok(()) => {}
+                }
+            }
+        }
+        let (events, text, clip) = self.outgoing()?;
+        ensure!(events.is_empty(), "Only the operator can send input");
+        // Encode into memory first so a lock during capture cannot leave half a frame on the wire.
+        let mut frame = Vec::new();
+        if !locked {
+            let sent = encoder.frame(&mut frame, monitors, |m| {
+                self.cancel.check()?;
+                desktop.capture(m)
+            });
+            match sent {
+                Err(e) if !desktop.locked() => return Err(e),
+                Err(_) => {
+                    frame.clear();
+                    locked = true;
+                }
+                Ok(()) => {}
+            }
+        }
+        if locked {
+            let since = *locked_since.get_or_insert_with(|| {
+                // The picture will have changed by the time the user returns.
+                encoder.refresh();
+                Instant::now()
+            });
+            ensure!(
+                since.elapsed() < LOCK_LIMIT,
+                "The sharing PC stayed locked for 24 hours. Share again after unlocking."
+            );
+        } else if locked_since.take().is_some()
+            && let Err(error) = desktop.release()
+        {
+            eprintln!("Could not release remote input after unlock: {error:#}");
+        }
+        Ok((locked, text, clip, frame))
     }
 
     fn receive_text(&self, r: &mut impl Read) -> Result<()> {
@@ -1186,6 +1479,174 @@ mod tests {
             "held keys not released after unlock"
         );
         user.cancel.stop();
+        Ok(())
+    }
+
+    /// Break the link under both ends, the way a network drop does.
+    fn cut(session: &Session) {
+        if let Some(socket) = session.cancel.socket.lock().unwrap().as_ref() {
+            socket.shutdown(Shutdown::Both).unwrap();
+        }
+    }
+
+    /// The `Ended` reason, waiting long enough for Windows' slow refused connects.
+    fn ended_slowly(s: &Session) -> Result<String> {
+        loop {
+            if let Notice::Ended(m) = s.notices.recv_timeout(Duration::from_secs(60))? {
+                return Ok(m);
+            }
+        }
+    }
+
+    fn lost(s: &Session, value: bool) -> Result<()> {
+        wait_for(s, |n| {
+            matches!(n, Notice::Lost(v) if v == value).then_some(())
+        })
+    }
+
+    #[test]
+    fn a_dropped_link_resumes_without_a_new_password() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, _, _) = live(&client)?;
+        wait_for(&operator, |n| matches!(n, Notice::Image(_)).then_some(()))?;
+        cut(&operator);
+        lost(&operator, true)?;
+        lost(&user, true)?;
+        lost(&user, false)?;
+        lost(&operator, false)?;
+        // The operator's picture is redrawn in full and input flows again.
+        let mut seen = [false; 2];
+        wait_for(&operator, |n| {
+            if let Notice::Image(p) = n {
+                seen[p.monitor] = true;
+            }
+            seen.iter().all(|s| *s).then_some(())
+        })?;
+        let key = Input::Key { vk: 66, down: true };
+        operator.send(Action::Input(vec![key]))?;
+        operator.send(Action::Text("after resume".into()))?;
+        wait_for(&user, |n| {
+            matches!(&n, Notice::Text(t) if t == "after resume").then_some(())
+        })?;
+        // The text notice precedes applying the input, so wait for a full round trip.
+        user.send(Action::Text("ack".into()))?;
+        wait_for(&operator, |n| {
+            matches!(&n, Notice::Text(t) if t == "ack").then_some(())
+        })?;
+        assert!(client.events.lock().unwrap().contains(&key));
+        Ok(())
+    }
+
+    #[test]
+    fn resume_accepts_only_the_session_token() -> Result<()> {
+        let invite = Invitation::new()?;
+        let token = tls::new_token()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let monitors = [LEFT, RIGHT];
+        thread::scope(|scope| -> Result<()> {
+            let server = scope.spawn(|| -> Vec<bool> {
+                let (tx, _notices) = mpsc::sync_channel(40);
+                let (_actions, rx) = mpsc::sync_channel(8);
+                let worker = Worker {
+                    notices: tx,
+                    actions: rx,
+                    cancel: Cancel {
+                        stopped: Arc::new(AtomicBool::new(false)),
+                        socket: Arc::new(Mutex::new(None)),
+                    },
+                    ctx: egui::Context::default(),
+                    clip: RefCell::new(ClipState::new(scratch("resume"))),
+                };
+                (0..4)
+                    .map(|_| {
+                        let (tcp, _) = listener.accept().unwrap();
+                        worker.resume_one(tcp, &invite, &token, &monitors).is_ok()
+                    })
+                    .collect()
+            });
+            let attempt = |first: &[u8], layout: &[Monitor]| -> Result<Vec<u8>> {
+                let (mut stream, _) = tls::connect(TcpStream::connect(address)?)?;
+                stream.write_all(first)?;
+                stream.flush()?;
+                let mut answer = Vec::new();
+                let mut byte = [0u8];
+                while stream.read_exact(&mut byte).is_ok() {
+                    answer.push(byte[0]);
+                    if answer.len() == 2 || answer == [PASS_BAD] {
+                        break;
+                    }
+                }
+                if answer.len() == 2 {
+                    protocol::write_layout(&mut stream, layout)?;
+                }
+                Ok(answer)
+            };
+            let good = [&[KIND_RESUME][..], &token[..]].concat();
+            let wrong = [&[KIND_RESUME][..], &[0; 16][..]].concat();
+            assert_eq!(attempt(&wrong, &monitors)?, [PASS_BAD], "wrong token");
+            assert_eq!(
+                attempt(&[KIND_PASSWORD, 1, 2], &monitors)?,
+                [PASS_BAD],
+                "password"
+            );
+            assert_eq!(attempt(&good, &monitors)?, [PASS_OK, ACCEPT], "right token");
+            // The right token with a different display layout is still refused.
+            assert_eq!(attempt(&good, &monitors[..1])?, [PASS_OK, ACCEPT]);
+            assert_eq!(server.join().unwrap(), [false, false, true, false]);
+            Ok(())
+        })
+    }
+
+    fn operator_address(operator: &Session) -> SocketAddr {
+        operator
+            .cancel
+            .socket
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_closed_operator_ends_the_sharing_session() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, _, _) = live(&client)?;
+        wait_for(&operator, |n| matches!(n, Notice::Image(_)).then_some(()))?;
+        drop(operator);
+        lost(&user, true)?;
+        let reason = ended_slowly(&user)?;
+        assert!(reason.contains("no longer listening"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_different_server_on_the_same_port_never_gets_the_token() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, _, _) = live(&client)?;
+        wait_for(&operator, |n| matches!(n, Notice::Image(_)).then_some(()))?;
+        let address = operator_address(&operator);
+        drop(operator);
+        let impostor = Session::listen(egui::Context::default(), address, scratch("impostor"))?;
+        assert!(matches!(next(&impostor)?, Notice::Listening { .. }));
+        let reason = ended_slowly(&user)?;
+        assert!(reason.contains("certificate changed"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_ended_on_purpose_does_not_leave_the_operator_waiting() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, _user, _, _) = live(&client)?;
+        wait_for(&operator, |n| matches!(n, Notice::Image(_)).then_some(()))?;
+        client.changed.store(true, Ordering::SeqCst);
+        let reason = wait_for(&operator, |n| match n {
+            Notice::Ended(m) => Some(m),
+            _ => None,
+        })?;
+        assert!(reason.contains("ended the session"), "{reason}");
         Ok(())
     }
 
