@@ -611,8 +611,11 @@ impl App {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Direct TCP   /   TLS 1.3")
-                                .color(Color32::from_rgb(174, 212, 246)),
+                            RichText::new(format!(
+                                "Direct TCP  /  TLS 1.3  /  protocol {}",
+                                tls::VERSION
+                            ))
+                            .color(Color32::from_rgb(174, 212, 246)),
                         );
                     });
                 });

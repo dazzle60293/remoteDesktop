@@ -18,7 +18,13 @@ use subtle::ConstantTimeEq;
 
 pub const INVITATION_TTL: Duration = Duration::from_secs(300);
 const SERVER_NAME: &str = "remote-desk.invalid";
-const PROTOCOL: &[u8] = b"remote-desk/1";
+/// Bump whenever the bytes on the wire change, so mixed builds fail at the handshake
+/// instead of mis-reading each other's frames ("Invalid tile order").
+#[cfg(windows)]
+pub const VERSION: u8 = 3;
+const PROTOCOL: &[u8] = b"remote-desk/3";
+const MISMATCH: &str =
+    "TLS handshake failed. Both PCs must run the same RemoteDesk build (protocol 3)";
 const HELLO: u8 = 1;
 const AUTHENTICATED: u8 = 1;
 const FINGERPRINT_BYTES: usize = 10;
@@ -145,9 +151,7 @@ impl Invitation {
         ensure!(Instant::now() < self.expires, "Invitation expired");
         let mut stream = StreamOwned::new(ServerConnection::new(self.config.clone())?, tcp);
         let mut hello = [0];
-        stream
-            .read_exact(&mut hello)
-            .context("TLS handshake failed")?;
+        stream.read_exact(&mut hello).context(MISMATCH)?;
         ensure!(Instant::now() < self.expires, "Invitation expired");
         ensure!(
             stream.conn.alpn_protocol() == Some(PROTOCOL) && hello == [HELLO],
@@ -178,7 +182,7 @@ pub fn connect(tcp: TcpStream) -> Result<(StreamOwned<ClientConnection, TcpStrea
     stream
         .conn
         .complete_io(&mut stream.sock)
-        .context("TLS handshake failed")?;
+        .context(MISMATCH)?;
     ensure!(
         stream.conn.alpn_protocol() == Some(PROTOCOL),
         "Unsupported server protocol"
