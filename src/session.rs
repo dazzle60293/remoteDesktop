@@ -34,6 +34,11 @@ pub enum Notice {
     },
     /// Operator only: a connection was refused (wrong password or protocol).
     Failed(String),
+    /// Operator only: the password was regenerated after a failed attempt.
+    Regenerated {
+        secret: tls::Secret,
+        start: Instant,
+    },
     Peer(SocketAddr),
     RequestControl,
     /// Sharing PC: about to share; carries the operator certificate fingerprint.
@@ -266,6 +271,54 @@ fn perf_log(line: &str) {
     }
 }
 
+#[derive(Debug)]
+struct WrongPassword(SocketAddr);
+
+impl std::fmt::Display for WrongPassword {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "wrong or expired password from {}", self.0)
+    }
+}
+
+impl std::error::Error for WrongPassword {}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` from Unix seconds (proleptic Gregorian, UTC).
+fn utc(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// Appends a line to `%TEMP%\\RemoteDesk-auth.log`. Never records the password itself.
+fn auth_log(event: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("RemoteDesk-auth.log"))
+    {
+        let _ = writeln!(file, "{} {event}", utc(now));
+    }
+}
+
 fn timeout(tcp: &TcpStream, timeout: Duration) -> Result<()> {
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
@@ -330,7 +383,7 @@ impl Worker {
             if stream.write_all(&[PASS_BAD]).is_ok() {
                 stream.flush().ok();
             }
-            bail!("wrong or expired password from {peer}");
+            return Err(WrongPassword(peer).into());
         }
         stream.write_all(&[PASS_OK])?;
         stream.flush()?;
@@ -342,8 +395,8 @@ impl Worker {
         let listener = TcpListener::bind(address).context("Cannot listen on this TCP port")?;
         listener.set_nonblocking(true)?;
         let invite = Invitation::new()?;
-        let secret = tls::new_secret()?;
-        let start = Instant::now();
+        let mut secret = tls::new_secret()?;
+        let mut start = Instant::now();
         let expires = start + tls::INVITATION_TTL;
         self.notify(Notice::Listening {
             address: listener.local_addr()?,
@@ -371,15 +424,35 @@ impl Worker {
                 Ok(stream) => break stream,
                 Err(e) => {
                     self.cancel.check()?;
+                    auth_log(&format!("refused: {e:#}"));
+                    if e.downcast_ref::<tls::VersionMismatch>().is_some() {
+                        // Not a guess: a build mix-up. Keep the invitation and the password.
+                        self.notify(Notice::Failed(format!("Refused a connection: {e:#}.")))?;
+                        continue;
+                    }
                     failures += 1;
+                    let wrong = e.downcast_ref::<WrongPassword>().is_some();
+                    if wrong {
+                        // A guess was made, so the old password is burned.
+                        secret = tls::new_secret()?;
+                        start = Instant::now();
+                    }
                     ensure!(
                         failures < FAILURES,
                         "Too many failed connections. Create a new invitation."
                     );
                     self.notify(Notice::Failed(format!(
-                        "Refused a connection: {e:#}. {} tries left.",
-                        FAILURES - failures
+                        "Refused a connection: {e:#}. {} tries left.{}",
+                        FAILURES - failures,
+                        if wrong {
+                            " A new password was generated."
+                        } else {
+                            ""
+                        }
                     )))?;
+                    if wrong {
+                        self.notify(Notice::Regenerated { secret, start })?;
+                    }
                 }
             }
         };
@@ -775,8 +848,14 @@ mod tests {
         let Notice::Failed(message) = next(&invite.operator)? else {
             bail!("Operator did not report the refusal")
         };
-        assert!(message.contains("2 tries left"));
-        let good = invite.join(invite.password(), &client, scratch("sharing"))?;
+        assert!(message.contains("2 tries left") && message.contains("new password"));
+        let Notice::Regenerated { secret, start } = next(&invite.operator)? else {
+            bail!("Password was not regenerated")
+        };
+        assert_ne!(secret, invite.secret);
+        let fresh = tls::otp(&secret, tls::window(start));
+        assert_ne!(fresh, invite.password());
+        let good = invite.join(fresh, &client, scratch("sharing"))?;
         assert!(matches!(next(&good)?, Notice::Peer(_)));
         assert!(matches!(next(&invite.operator)?, Notice::Peer(_)));
         assert!(matches!(next(&invite.operator)?, Notice::RequestControl));
@@ -796,7 +875,7 @@ mod tests {
         }
         loop {
             match next(&invite.operator)? {
-                Notice::Failed(_) => {}
+                Notice::Failed(_) | Notice::Regenerated { .. } => {}
                 Notice::Ended(reason) => {
                     assert!(reason.contains("Too many failed connections"));
                     break;
@@ -894,6 +973,13 @@ mod tests {
         operator.send(Action::Text("still alive".into()))?;
         assert!(wait_for(&user, |n| matches!(n, Notice::Text(_)).then_some(())).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn utc_formats_known_instants() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(utc(1_798_071_062), "2026-12-24T00:11:02Z");
     }
 
     #[test]

@@ -18,13 +18,53 @@ use subtle::ConstantTimeEq;
 
 pub const INVITATION_TTL: Duration = Duration::from_secs(300);
 const SERVER_NAME: &str = "remote-desk.invalid";
+/// Both PCs must run exactly this version. It is exchanged right after the TLS handshake.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bump whenever the bytes on the wire change, so mixed builds fail at the handshake
 /// instead of mis-reading each other's frames ("Invalid tile order").
-#[cfg(windows)]
-pub const VERSION: u8 = 3;
-const PROTOCOL: &[u8] = b"remote-desk/3";
+const PROTOCOL: &[u8] = b"remote-desk/4";
 const MISMATCH: &str =
-    "TLS handshake failed. Both PCs must run the same RemoteDesk build (protocol 3)";
+    "TLS handshake failed. Both PCs must run the same RemoteDesk version (this one is";
+const VERSION_MISMATCH: u8 = 2;
+
+fn mismatch() -> String {
+    format!("{MISMATCH} {APP_VERSION})")
+}
+
+/// The two PCs run different RemoteDesk versions.
+#[derive(Debug)]
+pub struct VersionMismatch {
+    pub theirs: String,
+    pub ours: String,
+}
+
+impl std::fmt::Display for VersionMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "version mismatch: the other PC runs RemoteDesk {}, this PC runs {}. Install the same version on both PCs",
+            self.theirs, self.ours
+        )
+    }
+}
+
+impl std::error::Error for VersionMismatch {}
+
+fn write_version(w: &mut impl Write, version: &str) -> Result<()> {
+    ensure!(version.len() <= 32, "Version string too long");
+    w.write_all(&[version.len() as u8])?;
+    w.write_all(version.as_bytes())?;
+    Ok(())
+}
+
+fn read_version(r: &mut impl Read) -> Result<String> {
+    let mut len = [0];
+    r.read_exact(&mut len)?;
+    ensure!(len[0] <= 32, "Version string too long");
+    let mut bytes = vec![0; usize::from(len[0])];
+    r.read_exact(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 const HELLO: u8 = 1;
 const AUTHENTICATED: u8 = 1;
 const FINGERPRINT_BYTES: usize = 10;
@@ -148,15 +188,34 @@ impl Invitation {
 
     /// Completes the TLS handshake. The client is authenticated later by the typed product.
     pub fn accept(&self, tcp: TcpStream) -> Result<StreamOwned<ServerConnection, TcpStream>> {
+        self.accept_as(tcp, APP_VERSION)
+    }
+
+    fn accept_as(
+        &self,
+        tcp: TcpStream,
+        version: &str,
+    ) -> Result<StreamOwned<ServerConnection, TcpStream>> {
         ensure!(Instant::now() < self.expires, "Invitation expired");
         let mut stream = StreamOwned::new(ServerConnection::new(self.config.clone())?, tcp);
         let mut hello = [0];
-        stream.read_exact(&mut hello).context(MISMATCH)?;
+        stream.read_exact(&mut hello).context(mismatch())?;
         ensure!(Instant::now() < self.expires, "Invitation expired");
         ensure!(
             stream.conn.alpn_protocol() == Some(PROTOCOL) && hello == [HELLO],
             "Client used an unsupported protocol"
         );
+        let theirs = read_version(&mut stream).context(mismatch())?;
+        if theirs != version {
+            stream.write_all(&[VERSION_MISMATCH])?;
+            write_version(&mut stream, version)?;
+            stream.flush()?;
+            return Err(VersionMismatch {
+                theirs,
+                ours: version.to_owned(),
+            }
+            .into());
+        }
         stream.write_all(&[AUTHENTICATED])?;
         stream.flush()?;
         Ok(stream)
@@ -165,6 +224,13 @@ impl Invitation {
 
 /// Returns the stream and the server certificate fingerprint to show the user.
 pub fn connect(tcp: TcpStream) -> Result<(StreamOwned<ClientConnection, TcpStream>, String)> {
+    connect_as(tcp, APP_VERSION)
+}
+
+fn connect_as(
+    tcp: TcpStream,
+    version: &str,
+) -> Result<(StreamOwned<ClientConnection, TcpStream>, String)> {
     let builder =
         ClientConfig::builder_with_provider(provider()).with_protocol_versions(&[&TLS13])?;
     let seen = Arc::new(Mutex::new(None));
@@ -182,7 +248,7 @@ pub fn connect(tcp: TcpStream) -> Result<(StreamOwned<ClientConnection, TcpStrea
     stream
         .conn
         .complete_io(&mut stream.sock)
-        .context(MISMATCH)?;
+        .context(mismatch())?;
     ensure!(
         stream.conn.alpn_protocol() == Some(PROTOCOL),
         "Unsupported server protocol"
@@ -193,11 +259,20 @@ pub fn connect(tcp: TcpStream) -> Result<(StreamOwned<ClientConnection, TcpStrea
         .take()
         .context("Server sent no certificate")?;
     stream.write_all(&[HELLO])?;
+    write_version(&mut stream, version)?;
     stream.flush()?;
     let mut status = [0];
     stream
         .read_exact(&mut status)
         .context("Server rejected the connection")?;
+    if status == [VERSION_MISMATCH] {
+        let theirs = read_version(&mut stream)?;
+        return Err(VersionMismatch {
+            theirs,
+            ours: version.to_owned(),
+        }
+        .into());
+    }
     ensure!(status == [AUTHENTICATED], "Server rejected the connection");
     Ok((stream, fingerprint))
 }
@@ -299,6 +374,40 @@ mod tests {
         let mut data = [0; 4];
         stream.read_exact(&mut data)?;
         assert_eq!(&data, b"pong");
+        peer.join().unwrap()
+    }
+
+    #[test]
+    fn different_versions_are_refused_by_both_ends_with_both_numbers() -> Result<()> {
+        let (server, client) = sockets()?;
+        let invitation = Invitation::new()?;
+        let peer = thread::spawn(move || invitation.accept_as(server, "0.3.0").map(|_| ()));
+        let client_error = connect_as(client, "0.2.0").map(|_| ()).unwrap_err();
+        let server_error = peer.join().unwrap().unwrap_err();
+        let on_client = client_error
+            .downcast_ref::<VersionMismatch>()
+            .expect("typed");
+        assert_eq!(
+            (on_client.theirs.as_str(), on_client.ours.as_str()),
+            ("0.3.0", "0.2.0")
+        );
+        let on_server = server_error
+            .downcast_ref::<VersionMismatch>()
+            .expect("typed");
+        assert_eq!(
+            (on_server.theirs.as_str(), on_server.ours.as_str()),
+            ("0.2.0", "0.3.0")
+        );
+        assert!(format!("{client_error:#}").contains("0.3.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn matching_versions_pass() -> Result<()> {
+        let (server, client) = sockets()?;
+        let invitation = Invitation::new()?;
+        let peer = thread::spawn(move || invitation.accept_as(server, "0.3.0").map(|_| ()));
+        connect_as(client, "0.3.0")?;
         peer.join().unwrap()
     }
 

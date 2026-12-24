@@ -20,7 +20,8 @@ Clipboard and files (either direction, while connected):
 - **Send file…** or drag files or folders onto the window. They arrive in `Downloads\RemoteDesk` on the other PC; **Open folder** shows them. Limits: 10,000 files and 512 MB per transfer. Names are validated (no `..`, drive letters or reserved Windows names), existing files are never overwritten (a ` (1)` suffix is added), and symlinks are skipped.
 - Automatic Explorer-style Ctrl+C / Ctrl+V of files is not implemented.
 
-A wrong or expired password is refused and the operator keeps listening. Three refused connections end the invitation. Unused invitations expire after five minutes.
+Both PCs must run the same RemoteDesk version (shown as `vX.Y.Z` on the home screen and in the session bar). A mismatch is refused with both versions named, and does not count against the invitation.
+A wrong or expired password is refused, logged to `%TEMP%\RemoteDesk-auth.log` (time, peer address; never the password) and replaced by a newly generated password at once. Three refused connections end the invitation. Unused invitations expire after five minutes.
 Each invitation uses a new TLS 1.3 certificate. The client does not pin it, so the 32-bit password proves only that the client saw the operator's screen. Compare the two fingerprints to rule out a man in the middle, and do not use this on an untrusted network.
 
 The operator listens on all IPv4 interfaces for one connection. Use a permitted LAN or VPN route to the listening port.

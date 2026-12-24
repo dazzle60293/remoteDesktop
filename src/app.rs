@@ -204,6 +204,7 @@ impl App {
                     self.screen = Screen::Wait("Checking the invitation…");
                 }
                 Notice::Failed(message) => self.feedback = message,
+                Notice::Regenerated { secret, start } => self.otp = Some((secret, start)),
                 Notice::ClipText(text) => {
                     if self.sync_clip && winclip::set_text(&text) {
                         // Our own write must not be sent straight back.
@@ -502,6 +503,7 @@ impl App {
                     ui.colored_label(GREEN, RichText::new("CONTROL").strong());
                 }
                 ui.monospace(&self.peer);
+                ui.weak(format!("v{}", tls::APP_VERSION));
                 let text = if self.text_open {
                     "Back"
                 } else if self.received.is_empty() {
@@ -612,8 +614,8 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Direct TCP  /  TLS 1.3  /  protocol {}",
-                                tls::VERSION
+                                "Direct TCP  /  TLS 1.3  /  v{}",
+                                tls::APP_VERSION
                             ))
                             .color(Color32::from_rgb(174, 212, 246)),
                         );
