@@ -60,6 +60,7 @@ pub struct Viewer {
     view: View,
     zoom: Zoom,
     controls: Controls,
+    locked: bool,
 }
 
 impl Viewer {
@@ -77,7 +78,14 @@ impl Viewer {
             view: View::Combined,
             zoom: Zoom::fit(),
             controls: Controls::default(),
+            locked: false,
         }
+    }
+
+    /// The sharing PC locked or unlocked; while locked the picture is the last one received.
+    #[cfg(windows)]
+    pub fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
     }
 
     pub fn update(&mut self, ctx: &Context, monitor: usize, pos: [usize; 2], image: ColorImage) {
@@ -129,6 +137,19 @@ impl Viewer {
         };
         self.controls
             .canvas(ctx, screens, &mut self.zoom, &mut events);
+        if self.locked {
+            egui::Area::new(egui::Id::new("remote-locked"))
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.heading("Remote PC is locked");
+                        ui.label(
+                            "Waiting for someone to sign in there. The session resumes by itself.",
+                        );
+                    });
+                });
+        }
         if self.view == View::Separate {
             for (idx, screen) in self.screens.iter().enumerate().skip(1) {
                 let title = format!("RemoteDesk  ·  Monitor {}", idx + 1);

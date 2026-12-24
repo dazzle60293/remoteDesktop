@@ -22,7 +22,7 @@ const SERVER_NAME: &str = "remote-desk.invalid";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bump whenever the bytes on the wire change, so mixed builds fail at the handshake
 /// instead of mis-reading each other's frames ("Invalid tile order").
-const PROTOCOL: &[u8] = b"remote-desk/5";
+const PROTOCOL: &[u8] = b"remote-desk/6";
 const MISMATCH: &str =
     "TLS handshake failed. Both PCs must run the same RemoteDesk version (this one is";
 const VERSION_MISMATCH: u8 = 2;

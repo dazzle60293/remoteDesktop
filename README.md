@@ -42,6 +42,8 @@ The client needs outbound TCP access. Both PCs need a working OpenGL graphics dr
 
 Selecting a monitor changes the operator's view only. The client continues to share all monitors. Operating-system shortcuts may stay local.
 The client shares ordinary applications. Elevated applications, the sign-in screen and secure desktop prompts require local interaction.
+
+**Locking the sharing PC does not end the session.** While Windows shows the lock or sign-in screen the sharing PC pauses: it stops capturing, drops the operator's input and keeps the connection open, and the operator sees a "Remote PC is locked" banner over the last picture. Sign in again and the session resumes by itself with a full redraw, with no new password. A lock that lasts more than 30 minutes ends the session. The operator cannot unlock the PC remotely (that needs a SYSTEM service; not built).
 A desktop switch, lock, display layout change or connection loss ends sharing. Review the new layout before reconnecting.
 
 ## Scope of this build

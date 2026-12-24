@@ -244,6 +244,12 @@ impl App {
                     self.screen = Screen::Viewing(Viewer::new(monitors));
                     window(ctx, &self.screen);
                 }
+                Notice::Locked(locked) => {
+                    let Screen::Viewing(viewer) = &mut self.screen else {
+                        bail!("Unexpected lock notice")
+                    };
+                    viewer.set_locked(locked);
+                }
                 Notice::Image(patch) => {
                     let Screen::Viewing(viewer) = &mut self.screen else {
                         bail!("Unexpected screen update")

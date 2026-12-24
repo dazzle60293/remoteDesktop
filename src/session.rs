@@ -19,6 +19,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DECISION_TIMEOUT: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MIN_PERIOD: Duration = Duration::from_millis(16);
+/// While the sharing PC is locked there is nothing to capture; poll gently.
+const LOCKED_PERIOD: Duration = Duration::from_millis(250);
+/// A lock that lasts longer than this ends the session.
+const LOCK_LIMIT: Duration = Duration::from_secs(30 * 60);
 const ACCEPT: u8 = 1;
 const PASS_OK: u8 = 1;
 const PASS_BAD: u8 = 0;
@@ -45,6 +49,8 @@ pub enum Notice {
     RequestShare(String),
     Sharing,
     Viewing(Vec<Monitor>),
+    /// Operator only: the sharing PC locked (true) or was unlocked (false).
+    Locked(bool),
     Image(Patch),
     Text(String),
     /// The peer copied text and clipboard sync is on.
@@ -210,6 +216,8 @@ pub trait Desktop {
     fn capture(&self, m: &Monitor) -> Result<Vec<u8>>;
     fn input(&mut self, event: &Input, monitors: &[Monitor]) -> Result<()>;
     fn release(&mut self) -> Result<()>;
+    /// True while Windows shows the lock or sign-in screen: nothing can be captured or controlled.
+    fn locked(&self) -> bool;
 }
 
 #[cfg(windows)]
@@ -226,6 +234,9 @@ impl Desktop for crate::desktop::Controls {
     }
     fn release(&mut self) -> Result<()> {
         self.release()
+    }
+    fn locked(&self) -> bool {
+        crate::desktop::session_available().is_err()
     }
 }
 
@@ -466,6 +477,7 @@ impl Worker {
         timeout(&stream.sock, IO_TIMEOUT)?;
         let mut decoder = Decoder::new(&monitors);
         self.notify(Notice::Viewing(monitors))?;
+        let mut was_locked = false;
         loop {
             self.cancel.check()?;
             let (events, text, clip) = self.outgoing()?;
@@ -477,7 +489,17 @@ impl Worker {
             stream.flush()?;
             self.receive_text(&mut stream)?;
             self.receive_clip(&mut stream)?;
-            decoder.frame(&mut stream, |patch| self.notify(Notice::Image(patch)))?;
+            let mut flag = [0u8];
+            stream.read_exact(&mut flag)?;
+            ensure!(flag[0] <= 1, "Invalid lock state");
+            let locked = flag[0] == 1;
+            if locked != was_locked {
+                was_locked = locked;
+                self.notify(Notice::Locked(locked))?;
+            }
+            if !locked {
+                decoder.frame(&mut stream, |patch| self.notify(Notice::Image(patch)))?;
+            }
         }
     }
 
@@ -521,35 +543,84 @@ impl Worker {
         monitors: &[Monitor],
     ) -> Result<()> {
         let mut encoder = Encoder::new(monitors);
+        let mut locked_since: Option<Instant> = None;
         loop {
             self.cancel.check()?;
             let events = protocol::read_input(stream, monitors)?;
             self.receive_text(stream)?;
             self.receive_clip(stream)?;
             let start = Instant::now();
-            ensure!(
-                desktop.layout()? == monitors,
-                "Display layout changed. Reconnect to approve the new displays."
-            );
-            for event in &events {
-                self.cancel.check()?;
-                desktop.input(event, monitors)?;
+            // A lock can strike between any two calls, so a failure while locked means "paused".
+            let mut locked = desktop.locked();
+            if !locked {
+                match desktop.layout() {
+                    Ok(now) => ensure!(
+                        now == monitors,
+                        "Display layout changed. Reconnect to approve the new displays."
+                    ),
+                    Err(e) if !desktop.locked() => return Err(e),
+                    Err(_) => locked = true,
+                }
+            }
+            if !locked {
+                for event in &events {
+                    self.cancel.check()?;
+                    match desktop.input(event, monitors) {
+                        Err(e) if !desktop.locked() => return Err(e),
+                        Err(_) => {
+                            locked = true;
+                            break;
+                        }
+                        Ok(()) => {}
+                    }
+                }
             }
             let (events, text, clip) = self.outgoing()?;
             ensure!(events.is_empty(), "Only the operator can send input");
+            // Encode into memory first so a lock during capture cannot leave half a frame on the wire.
+            let mut frame = Vec::new();
+            if !locked {
+                let sent = encoder.frame(&mut frame, monitors, |m| {
+                    self.cancel.check()?;
+                    desktop.capture(m)
+                });
+                match sent {
+                    Err(e) if !desktop.locked() => return Err(e),
+                    Err(_) => {
+                        frame.clear();
+                        locked = true;
+                    }
+                    Ok(()) => {}
+                }
+            }
+            if locked {
+                let since = *locked_since.get_or_insert_with(|| {
+                    // The picture will have changed by the time the user returns.
+                    encoder.refresh();
+                    Instant::now()
+                });
+                ensure!(
+                    since.elapsed() < LOCK_LIMIT,
+                    "The sharing PC stayed locked too long. Share again after unlocking."
+                );
+            } else if locked_since.take().is_some()
+                && let Err(error) = desktop.release()
+            {
+                eprintln!("Could not release remote input after unlock: {error:#}");
+            }
             {
                 let mut writer = BufWriter::with_capacity(64 * 1024, &mut *stream);
                 protocol::write_text(&mut writer, &text)?;
                 clip::write_clip(&mut writer, clip.as_ref())?;
-                encoder.frame(&mut writer, monitors, |m| {
-                    self.cancel.check()?;
-                    desktop.capture(m)
-                })?;
+                writer.write_all(&[u8::from(locked)])?;
+                writer.write_all(&frame)?;
+                writer.flush()?;
             }
             if let Some(line) = encoder.stats.report() {
                 perf_log(&line);
             }
-            thread::sleep(MIN_PERIOD.saturating_sub(start.elapsed()));
+            let period = if locked { LOCKED_PERIOD } else { MIN_PERIOD };
+            thread::sleep(period.saturating_sub(start.elapsed()));
         }
     }
 
@@ -723,6 +794,7 @@ mod tests {
         events: Arc<Mutex<Vec<Input>>>,
         released: Arc<AtomicBool>,
         changed: Arc<AtomicBool>,
+        locked: Arc<AtomicBool>,
     }
 
     impl Desktop for FakeDesktop {
@@ -732,6 +804,9 @@ mod tests {
             } else {
                 Ok(vec![LEFT, RIGHT])
             }
+        }
+        fn locked(&self) -> bool {
+            self.locked.load(Ordering::SeqCst)
         }
         fn capture(&self, m: &Monitor) -> Result<Vec<u8>> {
             self.captures.fetch_add(1, Ordering::SeqCst);
@@ -1062,6 +1137,55 @@ mod tests {
         assert_eq!(client.events.lock().unwrap().len(), 1);
         drop(user);
         assert!(client.released.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[test]
+    fn lock_pauses_and_unlock_resumes_with_a_full_refresh() -> Result<()> {
+        let client = FakeDesktop::default();
+        let (operator, user, _, _) = live(&client)?;
+        // Drain the first full frame (one patch per tile grid cell; the monitors are tiny).
+        wait_for(&operator, |n| matches!(n, Notice::Image(_)).then_some(()))?;
+        client.locked.store(true, Ordering::SeqCst);
+        wait_for(&operator, |n| {
+            matches!(n, Notice::Locked(true)).then_some(())
+        })?;
+        let captured = client.captures.load(Ordering::SeqCst);
+        let events = client.events.lock().unwrap().len();
+        operator.send(Action::Input(vec![Input::Key { vk: 65, down: true }]))?;
+        thread::sleep(Duration::from_millis(900));
+        assert_eq!(
+            client.captures.load(Ordering::SeqCst),
+            captured,
+            "captured while locked"
+        );
+        assert_eq!(
+            client.events.lock().unwrap().len(),
+            events,
+            "input reached a locked PC"
+        );
+        // Still connected: text crosses while locked.
+        user.send(Action::Text("while locked".into()))?;
+        wait_for(&operator, |n| {
+            matches!(&n, Notice::Text(t) if t == "while locked").then_some(())
+        })?;
+        client.locked.store(false, Ordering::SeqCst);
+        wait_for(&operator, |n| {
+            matches!(n, Notice::Locked(false)).then_some(())
+        })?;
+        // Every monitor is redrawn in full, although the fake screen never changed.
+        let mut seen = [false; 2];
+        wait_for(&operator, |n| {
+            if let Notice::Image(p) = n {
+                seen[p.monitor] = true;
+            }
+            seen.iter().all(|s| *s).then_some(())
+        })?;
+        assert!(
+            client.released.load(Ordering::SeqCst),
+            "held keys not released after unlock"
+        );
+        user.cancel.stop();
         Ok(())
     }
 

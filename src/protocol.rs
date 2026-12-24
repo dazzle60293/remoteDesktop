@@ -341,6 +341,11 @@ impl Encoder {
         }
     }
 
+    /// Forget the previous images so the next frame resends every tile.
+    pub fn refresh(&mut self) {
+        self.previous.iter_mut().for_each(Vec::clear);
+    }
+
     pub fn frame(
         &mut self,
         w: &mut impl Write,
