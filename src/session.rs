@@ -141,7 +141,7 @@ impl Session {
         ctx: egui::Context,
         host: String,
         port: u16,
-        password: u32,
+        password: u16,
         root: PathBuf,
         desktop: impl Desktop + Send + 'static,
     ) -> Result<Self> {
@@ -375,11 +375,11 @@ impl Worker {
         self.prepare(&tcp, false)?;
         let peer = tcp.peer_addr()?;
         let mut stream = invite.accept(tcp)?;
-        let mut given = [0u8; 4];
+        let mut given = [0u8; 2];
         stream
             .read_exact(&mut given)
             .context("No password received")?;
-        if !tls::check(secret, start, u32::from_be_bytes(given)) {
+        if !tls::check(secret, start, u16::from_be_bytes(given)) {
             if stream.write_all(&[PASS_BAD]).is_ok() {
                 stream.flush().ok();
             }
@@ -481,7 +481,7 @@ impl Worker {
         }
     }
 
-    fn share(&self, tcp: TcpStream, password: u32, mut desktop: impl Desktop) -> Result<()> {
+    fn share(&self, tcp: TcpStream, password: u16, mut desktop: impl Desktop) -> Result<()> {
         self.prepare(&tcp, true)?;
         let (mut stream, fingerprint) = tls::connect(tcp)?;
         stream.write_all(&password.to_be_bytes())?;
@@ -788,11 +788,11 @@ mod tests {
             })
         }
 
-        fn password(&self) -> u32 {
+        fn password(&self) -> u16 {
             tls::otp(&self.secret, tls::window(self.start))
         }
 
-        fn join(&self, password: u32, client: &FakeDesktop, root: PathBuf) -> Result<Session> {
+        fn join(&self, password: u16, client: &FakeDesktop, root: PathBuf) -> Result<Session> {
             Session::share(
                 egui::Context::default(),
                 self.address.ip().to_string(),
@@ -854,7 +854,6 @@ mod tests {
         };
         assert_ne!(secret, invite.secret);
         let fresh = tls::otp(&secret, tls::window(start));
-        assert_ne!(fresh, invite.password());
         let good = invite.join(fresh, &client, scratch("sharing"))?;
         assert!(matches!(next(&good)?, Notice::Peer(_)));
         assert!(matches!(next(&invite.operator)?, Notice::Peer(_)));
@@ -867,20 +866,28 @@ mod tests {
     fn three_failed_connections_end_the_invitation() -> Result<()> {
         let client = FakeDesktop::default();
         let invite = Invite::new(scratch("operator"))?;
-        let wrong = invite.password() ^ 1;
-        for _ in 0..3 {
+        let (mut secret, mut start) = (invite.secret, invite.start);
+        for round in 0..3 {
+            // A password that is certainly wrong for the secret currently in force.
+            let wrong = tls::otp(&secret, tls::window(start)) ^ 1;
             let user = invite.join(wrong, &client, scratch("sharing"))?;
             assert!(matches!(next(&user)?, Notice::Peer(_)));
             assert!(matches!(next(&user)?, Notice::Ended(_)));
-        }
-        loop {
-            match next(&invite.operator)? {
-                Notice::Failed(_) | Notice::Regenerated { .. } => {}
-                Notice::Ended(reason) => {
-                    assert!(reason.contains("Too many failed connections"));
-                    break;
-                }
-                _ => bail!("Unexpected operator notice"),
+            if round < 2 {
+                assert!(matches!(next(&invite.operator)?, Notice::Failed(_)));
+                let Notice::Regenerated {
+                    secret: s,
+                    start: t,
+                } = next(&invite.operator)?
+                else {
+                    bail!("Password was not regenerated")
+                };
+                (secret, start) = (s, t);
+            } else {
+                let Notice::Ended(reason) = next(&invite.operator)? else {
+                    bail!("Operator kept listening after three failures")
+                };
+                assert!(reason.contains("Too many failed connections"));
             }
         }
         assert_eq!(client.captures.load(Ordering::SeqCst), 0);

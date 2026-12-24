@@ -22,7 +22,7 @@ const SERVER_NAME: &str = "remote-desk.invalid";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bump whenever the bytes on the wire change, so mixed builds fail at the handshake
 /// instead of mis-reading each other's frames ("Invalid tile order").
-const PROTOCOL: &[u8] = b"remote-desk/4";
+const PROTOCOL: &[u8] = b"remote-desk/5";
 const MISMATCH: &str =
     "TLS handshake failed. Both PCs must run the same RemoteDesk version (this one is";
 const VERSION_MISMATCH: u8 = 2;
@@ -97,11 +97,13 @@ pub fn new_secret() -> Result<Secret> {
     Ok(secret)
 }
 
-/// The 4-byte (8 hex digit) one-time password for one-minute window `counter`: HMAC-SHA256 truncated.
-pub fn otp(secret: &Secret, counter: u64) -> u32 {
+/// The 2-byte (4 hex digit) one-time password for one-minute window `counter`.
+/// It is short on purpose: the operator allows only three wrong tries and regenerates it
+/// after each one.
+pub fn otp(secret: &Secret, counter: u64) -> u16 {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
     let tag = hmac::sign(&key, &counter.to_be_bytes());
-    u32::from_be_bytes(tag.as_ref()[..4].try_into().expect("4 bytes"))
+    u16::from_be_bytes(tag.as_ref()[..2].try_into().expect("2 bytes"))
 }
 
 /// Index of the current one-minute window since `start`.
@@ -115,28 +117,23 @@ pub fn seconds_left(start: Instant) -> u64 {
     OTP_PERIOD.as_secs() - start.elapsed().as_secs() % OTP_PERIOD.as_secs()
 }
 
-/// Two groups of four hex digits, e.g. `A1B2 C3D4`.
-pub fn show(value: u32) -> String {
-    let hex = format!("{value:08X}");
-    hex.as_bytes()
-        .chunks(4)
-        .map(|c| std::str::from_utf8(c).expect("hex"))
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Four hex digits, e.g. `A1B2`.
+pub fn show(value: u16) -> String {
+    format!("{value:04X}")
 }
 
-/// Parses what the user typed; spaces and dashes are ignored. Exactly 8 hex digits.
-pub fn parse(text: &str) -> Result<u32> {
+/// Parses what the user typed; spaces and dashes are ignored. Exactly 4 hex digits.
+pub fn parse(text: &str) -> Result<u16> {
     let digits: String = text
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
         .collect();
-    ensure!(digits.len() == 8, "Enter all 8 hex digits");
-    u32::from_str_radix(&digits, 16).context("Use only 0-9 and A-F")
+    ensure!(digits.len() == 4, "Enter all 4 hex digits");
+    u16::from_str_radix(&digits, 16).context("Use only 0-9 and A-F")
 }
 
 /// True if `given` is the current password, or the previous one (clock boundary grace).
-pub fn check(secret: &Secret, start: Instant, given: u32) -> bool {
+pub fn check(secret: &Secret, start: Instant, given: u16) -> bool {
     let now = window(start);
     let mut ok = given.to_be_bytes().ct_eq(&otp(secret, now).to_be_bytes());
     if now > 0 {
@@ -425,32 +422,41 @@ mod tests {
 
     #[test]
     fn otp_is_deterministic_rotates_and_parses() -> Result<()> {
-        let secret = new_secret()?;
-        assert_eq!(otp(&secret, 7), otp(&secret, 7));
-        assert_ne!(otp(&secret, 7), otp(&secret, 8));
-        assert_ne!(otp(&secret, 7), otp(&new_secret()?, 7));
-        let shown = show(0x00A1_B2C3);
-        assert_eq!(shown, "00A1 B2C3");
-        assert_eq!(parse(&shown.to_lowercase())?, 0x00A1_B2C3);
-        assert_eq!(parse("00a1-b2c3")?, 0x00A1_B2C3);
-        assert!(parse("00A1 B2").is_err() && parse("ZZZZ ZZZZ").is_err());
+        // Fixed secrets: only 16 bits, so random ones would collide now and then.
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(otp(&a, 7), otp(&a, 7));
+        let distinct = (0..8).filter(|c| otp(&a, *c) != otp(&a, c + 1)).count();
+        assert!(
+            distinct >= 6,
+            "consecutive windows should almost always differ"
+        );
+        assert!((0..8).any(|c| otp(&a, c) != otp(&b, c)));
+        assert_eq!(show(0x00A1), "00A1");
+        assert_eq!(show(0xA1B2), "A1B2");
+        assert_eq!(parse("a1b2")?, 0xA1B2);
+        assert_eq!(parse("A1 b2")?, 0xA1B2);
+        assert_eq!(parse("00a1")?, 0x00A1);
+        assert!(parse("A1B").is_err() && parse("A1B2C").is_err() && parse("ZZZZ").is_err());
         Ok(())
     }
 
     #[test]
     fn check_accepts_current_and_previous_window_only() -> Result<()> {
-        let secret = new_secret()?;
+        let secret = [3u8; 32];
+        // Windows 0..=4 of this secret must be pairwise distinct for the test to mean anything.
+        let values: Vec<u16> = (0..5).map(|c| otp(&secret, c)).collect();
+        let mut sorted = values.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 5, "pick another fixed secret: {values:?}");
         let start = Instant::now();
-        assert!(check(&secret, start, otp(&secret, 0)));
-        assert!(!check(&secret, start, otp(&secret, 0) ^ 1));
+        assert!(check(&secret, start, values[0]));
+        assert!(!check(&secret, start, values[0] ^ 1));
         let later = start.checked_sub(Duration::from_secs(61)).unwrap();
-        assert!(check(&secret, later, otp(&secret, 1)) && check(&secret, later, otp(&secret, 0)));
+        assert!(check(&secret, later, values[1]) && check(&secret, later, values[0]));
         let much_later = start.checked_sub(Duration::from_secs(185)).unwrap();
-        assert!(
-            check(&secret, much_later, otp(&secret, 3))
-                && check(&secret, much_later, otp(&secret, 2))
-        );
-        assert!(!check(&secret, much_later, otp(&secret, 1)));
+        assert!(check(&secret, much_later, values[3]) && check(&secret, much_later, values[2]));
+        assert!(!check(&secret, much_later, values[1]));
         Ok(())
     }
 

@@ -332,8 +332,8 @@ impl App {
                 TextEdit::singleline(&mut self.product)
                     .margin(egui::Margin::symmetric(8, 7))
                     .desired_width(f32::INFINITY)
-                    .hint_text("A1B2 C3D4")
-                    .char_limit(16),
+                    .hint_text("A1B2")
+                    .char_limit(8),
             );
             if button(ui, "Connect", BLUE) {
                 self.start(ui.ctx())?;
@@ -359,7 +359,7 @@ impl App {
             return;
         };
         ui.add_space(4.);
-        ui.label("One-time password, 4 bytes:");
+        ui.label("One-time password, 4 hex characters:");
         let code = tls::show(tls::otp(secret, tls::window(*start)));
         ui.label(RichText::new(code).monospace().size(30.));
         ui.weak(format!(

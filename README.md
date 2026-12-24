@@ -8,7 +8,7 @@
 
 Use this only on a private, trusted LAN or WLAN or a VPN. Connecting starts sharing immediately.
 
-1. On the operator PC, choose **Control another PC** and **Create invitation**. The window shows the listening port, a certificate fingerprint and a **one-time password**: 4 bytes, eight hex digits like `A1B2 C3D4`, changing every minute.
+1. On the operator PC, choose **Control another PC** and **Create invitation**. The window shows the listening port, a certificate fingerprint and a **one-time password**: 4 hex characters like `A1B2`, changing every minute.
 2. On the client PC, choose **Share this PC**. Enter the operator address as `host:port` (for example `192.168.1.23:28000`; the port defaults to 45880) and the current password, then click **Connect**.
 3. A correct password starts sharing all displays with remote control at once. There are no approval buttons. The sharing window shows the operator fingerprint, the **Stop sharing** button and the Ctrl+Shift+F8 stop key, and it can be minimized.
 
